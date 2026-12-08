@@ -122,3 +122,30 @@ pub fn collect_markdown(dir: &Path, out: &mut Vec<PathBuf>) {
         }
     }
 }
+
+/// Extrae etiquetas tipo `#tag` del contenido de una nota.
+pub fn extract_tags(content: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    for word in content.split_whitespace() {
+        if let Some(raw) = word.strip_prefix('#') {
+            let tag = raw.trim_matches(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'));
+            if !tag.is_empty() {
+                tags.push(tag.to_lowercase());
+            }
+        }
+    }
+    tags.sort();
+    tags.dedup();
+    tags
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_tags_ignores_headings_and_deduplicates() {
+        let tags = extract_tags("# Título\n\n#Fe y #oracion, otra vez #fe.\n");
+        assert_eq!(tags, vec!["fe".to_string(), "oracion".to_string()]);
+    }
+}

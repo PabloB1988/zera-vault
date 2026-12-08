@@ -44,3 +44,12 @@ cargo test --all-targets
 ```
 
 La integración de IA requiere una API key y conexión a internet. El botón **Probar** del panel valida la configuración; **Sugerir conexiones** analiza la nota actual y propone vínculos.
+
+## Fase 1: captura y organización
+
+- Captura rápida con `Cmd/Ctrl+K`: crea una nota nueva sin salir de la nota actual.
+- Crear carpetas desde la barra lateral.
+- Renombrar y eliminar notas con clic derecho en la lista.
+- Etiquetas `#tag` detectadas automáticamente y filtro por etiqueta.
+- Búsqueda por nombre y contenido, con conteo de resultados.
+- Nota diaria con plantilla de ideas, conexiones y próximo paso.

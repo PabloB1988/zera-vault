@@ -4,8 +4,8 @@ use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use notes_core::ai::{call_ai, keychain_delete, keychain_get, keychain_set};
 use notes_core::model::NoteLink;
 use notes_core::vault::{
-    collect_markdown as collect_markdown_core, parse_links, parse_wiki_links, sanitize_note_name,
-    timestamp_slug, today_ymd,
+    collect_markdown as collect_markdown_core, extract_tags, parse_links, parse_wiki_links,
+    sanitize_note_name, timestamp_slug, today_ymd,
 };
 use regex::Regex;
 use screenshots::Screen;
@@ -108,6 +108,14 @@ struct ObsidianApp {
     link_regex: Regex,
     preview_mode: bool,
     commonmark_cache: CommonMarkCache,
+    new_folder_name: String,
+    rename_target: Option<PathBuf>,
+    rename_name: String,
+    delete_target: Option<PathBuf>,
+    quick_capture_open: bool,
+    quick_capture_text: String,
+    tag_filter: Option<String>,
+    note_tags: HashMap<PathBuf, Vec<String>>,
     ai_visible: bool,
     ai_api_key: String,
     ai_base_url: String,
@@ -149,6 +157,14 @@ impl Default for ObsidianApp {
             link_regex: Regex::new(r"\[\[([^\]]+)\]\]").unwrap(),
             preview_mode: false,
             commonmark_cache: CommonMarkCache::default(),
+            new_folder_name: String::new(),
+            rename_target: None,
+            rename_name: String::new(),
+            delete_target: None,
+            quick_capture_open: false,
+            quick_capture_text: String::new(),
+            tag_filter: None,
+            note_tags: HashMap::new(),
             ai_visible: true,
             ai_api_key: String::new(),
             ai_base_url: "https://omni.palito-77-216-139-36.sslip.io/api/v1".to_string(),
@@ -185,6 +201,10 @@ impl eframe::App for ObsidianApp {
         let save_shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
         if ctx.input_mut(|i| i.consume_shortcut(&save_shortcut)) {
             self.save_note();
+        }
+        let capture_shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::K);
+        if ctx.input_mut(|i| i.consume_shortcut(&capture_shortcut)) {
+            self.quick_capture_open = true;
         }
 
         if self.screenshot_mode {
@@ -248,6 +268,16 @@ impl eframe::App for ObsidianApp {
                         let name = self.new_note_name.clone();
                         self.create_note(Some(&name));
                         self.new_note_name.clear();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_folder_name)
+                            .hint_text("Nueva carpeta"),
+                    );
+                    if ui.button("＋ Carpeta").clicked() {
+                        let name = self.new_folder_name.clone();
+                        self.create_folder(&name);
                     }
                 });
 
@@ -355,6 +385,8 @@ impl eframe::App for ObsidianApp {
                 });
             }
         });
+        self.show_quick_capture(ctx);
+        self.show_note_dialogs(ctx);
     }
 
     fn save(&mut self, storage: &mut dyn Storage) {
@@ -404,6 +436,7 @@ impl ObsidianApp {
         self.vault_index.clear();
         self.note_links.clear();
         self.note_contents.clear();
+        self.note_tags.clear();
 
         for path in &self.notes {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -416,6 +449,7 @@ impl ObsidianApp {
         for path in &self.notes {
             let content = fs::read_to_string(path).unwrap_or_default();
             self.note_contents.insert(path.clone(), content.clone());
+            self.note_tags.insert(path.clone(), extract_tags(&content));
             let raw_links = parse_links(&self.link_regex, &content);
             let resolved = raw_links
                 .iter()
@@ -870,31 +904,258 @@ impl ObsidianApp {
         });
     }
 
+    fn create_folder(&mut self, name: &str) {
+        if name.trim().is_empty() {
+            self.status = "Escribe un nombre de carpeta".to_string();
+            return;
+        }
+        let dir = match self.notes_dir.clone() {
+            Some(dir) => dir,
+            None => {
+                self.status = "Abre una bóveda primero".to_string();
+                return;
+            }
+        };
+        let folder = sanitize_note_name(name);
+        let path = dir.join(&folder);
+        match fs::create_dir_all(&path) {
+            Ok(()) => {
+                self.new_folder_name.clear();
+                self.refresh_notes();
+                self.status = format!("Carpeta creada: {folder}");
+            }
+            Err(e) => self.status = format!("No se pudo crear la carpeta: {e}"),
+        }
+    }
+
+    fn rename_note(&mut self, old: &Path, new_name: &str) {
+        if new_name.trim().is_empty() {
+            self.status = "Escribe un nombre nuevo".to_string();
+            return;
+        }
+        let parent = old.parent().unwrap_or_else(|| Path::new(""));
+        let new_path = parent.join(format!("{}.md", sanitize_note_name(new_name)));
+        if new_path == old {
+            self.status = "El nombre no cambió".to_string();
+            return;
+        }
+        if new_path.exists() {
+            self.status = "Ya existe una nota con ese nombre".to_string();
+            return;
+        }
+        let was_selected = self.selected_note.as_deref() == Some(old);
+        match fs::rename(old, &new_path) {
+            Ok(()) => {
+                self.refresh_notes();
+                if was_selected {
+                    self.load_note(new_path);
+                }
+                self.status = "Nota renombrada".to_string();
+            }
+            Err(e) => self.status = format!("No se pudo renombrar: {e}"),
+        }
+    }
+
+    fn delete_note(&mut self, path: &Path) {
+        match fs::remove_file(path) {
+            Ok(()) => {
+                self.refresh_notes();
+                self.status = "Nota eliminada".to_string();
+            }
+            Err(e) => self.status = format!("No se pudo eliminar: {e}"),
+        }
+    }
+
+    fn save_quick_capture(&mut self) {
+        let text = self.quick_capture_text.trim().to_string();
+        if text.is_empty() {
+            self.status = "La captura está vacía".to_string();
+            return;
+        }
+        let dir = match self.notes_dir.clone() {
+            Some(dir) => dir,
+            None => {
+                self.status = "Abre una bóveda primero".to_string();
+                return;
+            }
+        };
+        let first_line = text
+            .lines()
+            .next()
+            .unwrap_or("Captura")
+            .trim()
+            .trim_start_matches('#')
+            .trim();
+        let base = if first_line.is_empty() {
+            timestamp_slug()
+        } else {
+            sanitize_note_name(first_line)
+        };
+        let mut path = dir.join(format!("{base}.md"));
+        let mut counter = 1;
+        while path.exists() {
+            path = dir.join(format!("{base}-{counter}.md"));
+            counter += 1;
+        }
+        let title = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .unwrap_or_else(|| base.clone());
+        let content = format!("# {title}\n\n{text}\n");
+        match fs::write(&path, content) {
+            Ok(()) => {
+                self.quick_capture_open = false;
+                self.quick_capture_text.clear();
+                self.refresh_notes();
+                self.load_note(path);
+                self.status = "Captura guardada".to_string();
+            }
+            Err(e) => self.status = format!("No se pudo guardar la captura: {e}"),
+        }
+    }
+
+    fn show_quick_capture(&mut self, ctx: &egui::Context) {
+        if !self.quick_capture_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Captura rápida")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                ui.label("Idea, versículo o frase. Se guarda como nota nueva.");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.quick_capture_text)
+                        .desired_rows(7)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Escribe aquí..."),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Guardar").clicked() {
+                        self.save_quick_capture();
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        self.quick_capture_open = false;
+                        self.quick_capture_text.clear();
+                    }
+                });
+            });
+        if !open {
+            self.quick_capture_open = false;
+            self.quick_capture_text.clear();
+        }
+    }
+
+    fn show_note_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(target) = self.rename_target.clone() {
+            let mut open = true;
+            let mut name = self.rename_name.clone();
+            egui::Window::new("Renombrar nota")
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.text_edit_singleline(&mut name);
+                    ui.horizontal(|ui| {
+                        if ui.button("Renombrar").clicked() {
+                            self.rename_note(&target, &name);
+                            self.rename_target = None;
+                        }
+                        if ui.button("Cancelar").clicked() {
+                            self.rename_target = None;
+                        }
+                    });
+                });
+            if self.rename_target.is_some() {
+                self.rename_name = name;
+            }
+            if !open {
+                self.rename_target = None;
+            }
+        }
+        if let Some(target) = self.delete_target.clone() {
+            let mut open = true;
+            egui::Window::new("Eliminar nota")
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    let name = target
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    ui.label(format!("¿Eliminar «{name}»?"));
+                    ui.label("Esta acción no se puede deshacer.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Eliminar").clicked() {
+                            self.delete_note(&target);
+                            self.delete_target = None;
+                        }
+                        if ui.button("Cancelar").clicked() {
+                            self.delete_target = None;
+                        }
+                    });
+                });
+            if !open {
+                self.delete_target = None;
+            }
+        }
+    }
+
     fn show_explorer(&mut self, ui: &mut egui::Ui) {
         let query = self.search_query.trim().to_lowercase();
-        let matches: Vec<PathBuf> = if query.is_empty() {
-            self.notes.clone()
-        } else {
-            self.notes
-                .iter()
-                .filter(|note| {
-                    let name = note
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_lowercase())
-                        .unwrap_or_default();
-                    let content = self
-                        .note_contents
+        let tag_filter = self.tag_filter.clone();
+        let mut all_tags: Vec<String> = self.note_tags.values().flatten().cloned().collect();
+        all_tags.sort();
+        all_tags.dedup();
+        if !all_tags.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(self.tag_filter.is_none(), "Todos")
+                    .clicked()
+                {
+                    self.tag_filter = None;
+                }
+                for tag in &all_tags {
+                    let selected = self.tag_filter.as_deref() == Some(tag.as_str());
+                    if ui.selectable_label(selected, format!("#{tag}")).clicked() {
+                        self.tag_filter = Some(tag.clone());
+                    }
+                }
+            });
+            ui.separator();
+        }
+
+        let matches: Vec<PathBuf> = self
+            .notes
+            .iter()
+            .filter(|note| {
+                if let Some(tag) = &tag_filter
+                    && !self
+                        .note_tags
                         .get(*note)
-                        .map(|c| c.to_lowercase())
-                        .unwrap_or_default();
-                    name.contains(&query) || content.contains(&query)
-                })
-                .cloned()
-                .collect()
-        };
-
+                        .map(|tags| tags.contains(tag))
+                        .unwrap_or(false)
+                {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                let name = note
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                let content = self
+                    .note_contents
+                    .get(*note)
+                    .map(|c| c.to_lowercase())
+                    .unwrap_or_default();
+                name.contains(&query) || content.contains(&query)
+            })
+            .cloned()
+            .collect();
         ui.label(format!("{} notas", matches.len()));
-
         let root = self.notes_dir.clone().unwrap_or_default();
         let mut groups: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         for note in matches {
@@ -906,7 +1167,6 @@ impl ObsidianApp {
                 .unwrap_or_default();
             groups.entry(folder).or_default().push(note);
         }
-
         let mut clicked_note = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (folder, notes) in &groups {
@@ -923,18 +1183,42 @@ impl ObsidianApp {
                                 .file_name()
                                 .map(|name| name.to_string_lossy())
                                 .unwrap_or_default();
+                            let tags = self.note_tags.get(note).cloned().unwrap_or_default();
+                            let label = if tags.is_empty() {
+                                format!("📄 {}", name)
+                            } else {
+                                format!(
+                                    "📄 {}  {}",
+                                    name,
+                                    tags.iter()
+                                        .map(|t| format!("#{t}"))
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                )
+                            };
                             let is_selected = self.selected_note.as_ref() == Some(note);
-                            if ui
-                                .selectable_label(is_selected, format!("📄 {}", name))
-                                .clicked()
-                            {
+                            let response = ui.selectable_label(is_selected, label);
+                            if response.clicked() {
                                 clicked_note = Some(note.clone());
                             }
+                            response.context_menu(|ui| {
+                                if ui.button("Renombrar").clicked() {
+                                    self.rename_target = Some(note.clone());
+                                    self.rename_name = note
+                                        .file_stem()
+                                        .map(|stem| stem.to_string_lossy().to_string())
+                                        .unwrap_or_default();
+                                    ui.close_menu();
+                                }
+                                if ui.button("Eliminar").clicked() {
+                                    self.delete_target = Some(note.clone());
+                                    ui.close_menu();
+                                }
+                            });
                         }
                     });
             }
         });
-
         if let Some(note) = clicked_note {
             self.load_note(note);
         }
@@ -1328,5 +1612,38 @@ mod tests {
         assert!(markdown.contains("[regalo](wiki:1)"));
         assert_eq!(links.len(), 2);
         assert_eq!(links[1].1, "Gracia");
+    }
+    #[test]
+    fn quick_capture_and_rename_delete_note() {
+        let dir = std::env::temp_dir().join(format!(
+            "obsidian-rebuilt-test-{}-{}",
+            std::process::id(),
+            notes_core::vault::now_seconds()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut app = ObsidianApp {
+            notes_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        app.refresh_notes();
+        app.quick_capture_text = "Idea de prueba".to_string();
+        app.save_quick_capture();
+        let captured = app
+            .notes
+            .iter()
+            .find(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().contains("Idea de prueba"))
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .expect("la captura debe crear una nota");
+        app.rename_note(&captured, "Idea renombrada");
+        let renamed = dir.join("Idea renombrada.md");
+        assert!(renamed.exists());
+        app.delete_note(&renamed);
+        assert!(!renamed.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
