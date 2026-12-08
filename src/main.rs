@@ -130,6 +130,7 @@ struct ObsidianApp {
     ai_model: String,
     ai_question: String,
     ai_result: String,
+    ai_suggested_links: Vec<String>,
     ai_status: String,
     ai_pending: bool,
     ai_rx: Option<mpsc::Receiver<Result<String, String>>>,
@@ -181,6 +182,7 @@ impl Default for ObsidianApp {
             ai_model: "auto/coding:free".to_string(),
             ai_question: String::new(),
             ai_result: String::new(),
+            ai_suggested_links: Vec::new(),
             ai_status: String::new(),
             ai_pending: false,
             ai_rx: None,
@@ -653,7 +655,7 @@ impl ObsidianApp {
         match fs::read_to_string(&path) {
             Ok(content) => {
                 self.note_content = content;
-                self.wiki_cursor = 0;
+                self.wiki_cursor = self.note_content.chars().count();
                 self.selected_note = Some(path);
                 self.dirty = false;
                 self.status.clear();
@@ -715,7 +717,7 @@ impl ObsidianApp {
             .cursor_range
             .map(|range| range.primary.ccursor.index)
             .unwrap_or(self.wiki_cursor);
-        if output.response.has_focus() || output.cursor_range.is_some() {
+        if output.response.has_focus() {
             self.wiki_cursor = cursor_index;
         }
         if let Some((start, query)) = wiki_query_at(&content, cursor_index) {
@@ -958,6 +960,7 @@ impl ObsidianApp {
         match received {
             Some(Ok(Ok(text))) => {
                 self.ai_result = text;
+                self.ai_suggested_links = self.extract_ai_suggestions();
                 self.ai_status = "Respuesta lista".to_string();
                 self.ai_pending = false;
                 self.ai_rx = None;
@@ -988,10 +991,75 @@ impl ObsidianApp {
             .unwrap_or_else(|| "(ninguna nota seleccionada)".to_string());
 
         let content: String = self.note_content.chars().take(12_000).collect();
+        let selected_tags = self
+            .selected_note
+            .as_ref()
+            .and_then(|path| self.note_tags.get(path))
+            .cloned()
+            .unwrap_or_default();
+
+        // Contexto corto y relevante: backlinks, etiquetas compartidas y menciones.
+        let mut related: Vec<(usize, PathBuf)> = self
+            .notes
+            .iter()
+            .filter(|path| self.selected_note.as_ref() != Some(*path))
+            .filter_map(|path| {
+                let mut score = 0usize;
+                if self.backlinks.contains(path) {
+                    score += 5;
+                }
+                if let Some(tags) = self.note_tags.get(path) {
+                    score += tags
+                        .iter()
+                        .filter(|tag| selected_tags.contains(tag))
+                        .count()
+                        * 2;
+                }
+                if let (Some(stem), Some(text)) = (
+                    path.file_stem().and_then(|stem| stem.to_str()),
+                    self.note_contents.get(path),
+                ) && contains_word(text, stem)
+                {
+                    score += 1;
+                }
+                (score > 0).then(|| (score, path.clone()))
+            })
+            .collect();
+        related.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let related_text = related
+            .iter()
+            .take(5)
+            .filter_map(|(_, path)| {
+                let relative = path
+                    .strip_prefix(self.notes_dir.as_deref().unwrap_or(Path::new("")))
+                    .unwrap_or(path)
+                    .display()
+                    .to_string();
+                let text = self.note_contents.get(path)?;
+                let excerpt: String = text.chars().take(900).collect();
+                let tags = self
+                    .note_tags
+                    .get(path)
+                    .map(|tags| {
+                        tags.iter()
+                            .map(|tag| format!("#{tag}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                Some(format!(
+                    "### {}\nEtiquetas: {}\n{}\n",
+                    relative, tags, excerpt
+                ))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
         let titles = self
             .notes
             .iter()
-            .take(150)
+            .take(80)
             .filter_map(|path| {
                 path.file_stem()
                     .map(|stem| stem.to_string_lossy().to_string())
@@ -1001,8 +1069,8 @@ impl ObsidianApp {
 
         let instruction = if suggest {
             "Sugiere entre 3 y 5 conexiones concretas con otras notas de la bóveda. \
-             Para cada una indica el nombre exacto de la nota y una razón breve. \
-             Si ninguna encaja, dilo."
+             Para cada una usa exactamente el formato [[Nombre exacto de la nota]] y añade una razón breve. \
+             Usa solo nombres que existan en la lista de notas. Si ninguna encaja, dilo."
                 .to_string()
         } else if self.ai_question.trim().is_empty() {
             "Ayúdame a ordenar las ideas de esta nota y propone un próximo paso.".to_string()
@@ -1012,9 +1080,131 @@ impl ObsidianApp {
 
         format!(
             "Eres un asistente para preparar prédicas. Responde en español, con claridad y sin inventar citas bíblicas.\n\n\
-             Nota actual: {}\n\nContenido:\n{}\n\nNotas disponibles:\n- {}\n\nInstrucción:\n{}",
-            note_name, content, titles, instruction
+             Nota actual: {}\n\nContenido:\n{}\n\nContexto relacionado:\n{}\n\nNotas disponibles:\n- {}\n\nInstrucción:\n{}",
+            note_name, content, related_text, titles, instruction
         )
+    }
+
+    fn extract_ai_suggestions(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for capture in self.link_regex.captures_iter(&self.ai_result) {
+            let Some(raw) = capture.get(1) else { continue };
+            let target = raw
+                .as_str()
+                .split('|')
+                .next()
+                .unwrap_or("")
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if self.vault_index.contains_key(target) && !names.iter().any(|name| name == target) {
+                names.push(target.to_string());
+            }
+        }
+        names
+    }
+
+    fn insert_wiki_link(&mut self, name: &str) {
+        if self.selected_note.is_none() {
+            self.ai_status = "Selecciona una nota antes de insertar un enlace".to_string();
+            return;
+        }
+        let cursor = self.wiki_cursor.min(self.note_content.chars().count());
+        let byte = self
+            .note_content
+            .char_indices()
+            .nth(cursor)
+            .map(|(index, _)| index)
+            .unwrap_or(self.note_content.len());
+        let mut insertion = format!("[[{}]]", name);
+        if self.note_content[..byte]
+            .chars()
+            .last()
+            .is_some_and(|c| !c.is_whitespace())
+        {
+            insertion.insert(0, ' ');
+        }
+        if self.note_content[byte..]
+            .chars()
+            .next()
+            .is_some_and(|c| !c.is_whitespace())
+        {
+            insertion.push(' ');
+        }
+        self.note_content.insert_str(byte, &insertion);
+        self.wiki_cursor = cursor + insertion.chars().count();
+        self.dirty = true;
+        self.update_links();
+        self.status = format!("Enlace insertado: {}", name);
+        self.ai_status = format!("Insertado [[{}]]", name);
+    }
+
+    fn save_ai_as_note(&mut self) {
+        let result = self.ai_result.trim().to_string();
+        if result.is_empty() {
+            return;
+        }
+        if self.dirty {
+            self.save_note();
+            if self.dirty {
+                self.ai_status = "No se pudo guardar la nota actual".to_string();
+                return;
+            }
+        }
+        let dir = match self.notes_dir.clone() {
+            Some(dir) => dir,
+            None => {
+                self.ai_status = "Abre una bóveda primero".to_string();
+                return;
+            }
+        };
+        let first_line = result
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("Sugerencia IA")
+            .trim()
+            .trim_start_matches(|c: char| c == '#' || c == '-' || c == '*' || c.is_whitespace());
+        let base = if first_line.is_empty() {
+            timestamp_slug()
+        } else {
+            sanitize_note_name(&first_line.chars().take(60).collect::<String>())
+        };
+        let mut path = dir.join(format!("{base}.md"));
+        let mut counter = 1;
+        while path.exists() {
+            path = dir.join(format!("{base}-{counter}.md"));
+            counter += 1;
+        }
+        let title = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .unwrap_or_else(|| base.clone());
+        match fs::write(&path, format!("# {title}\n\n{result}\n")) {
+            Ok(()) => {
+                self.refresh_notes();
+                self.load_note(path);
+                self.ai_status = "Respuesta guardada como nota".to_string();
+            }
+            Err(err) => self.ai_status = format!("No se pudo guardar la nota: {err}"),
+        }
+    }
+
+    fn append_ai_to_note(&mut self) {
+        let result = self.ai_result.trim().to_string();
+        if result.is_empty() || self.selected_note.is_none() {
+            self.ai_status = "Selecciona una nota primero".to_string();
+            return;
+        }
+        self.note_content
+            .push_str(&format!("\n\n## Sugerencia IA\n\n{result}\n"));
+        self.dirty = true;
+        self.save_note();
+        self.ai_status = if self.dirty {
+            "No se pudo guardar la sugerencia".to_string()
+        } else {
+            "Sugerencia añadida a la nota".to_string()
+        };
     }
 
     fn ask_ai(&mut self, suggest: bool) {
@@ -1035,6 +1225,7 @@ impl ObsidianApp {
         self.ai_pending = true;
         self.ai_rx = Some(receiver);
         self.ai_result.clear();
+        self.ai_suggested_links.clear();
         self.ai_status = "Consultando OmniRoute...".to_string();
 
         std::thread::spawn(move || {
@@ -1129,22 +1320,70 @@ impl ObsidianApp {
         }
 
         ui.separator();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            if self.ai_result.is_empty() {
-                ui.label(
-                    egui::RichText::new(
-                        "Configura la clave y pide una sugerencia. La respuesta aparecerá aquí.",
-                    )
-                    .weak(),
-                );
-            } else {
-                CommonMarkViewer::new("ai_result_viewer").show(
-                    ui,
-                    &mut self.commonmark_cache,
-                    &self.ai_result,
-                );
-            }
-        });
+        let result = self.ai_result.clone();
+        let suggestions = self.ai_suggested_links.clone();
+        let mut save_note_clicked = false;
+        let mut append_clicked = false;
+        let mut insert_choice: Option<String> = None;
+
+        egui::ScrollArea::vertical()
+            .max_height(280.0)
+            .show(ui, |ui| {
+                if result.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "Configura la clave y pide una sugerencia. La respuesta aparecerá aquí.",
+                        )
+                        .weak(),
+                    );
+                } else {
+                    CommonMarkViewer::new("ai_result_viewer").show(
+                        ui,
+                        &mut self.commonmark_cache,
+                        &result,
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Guardar como nota").clicked() {
+                            save_note_clicked = true;
+                        }
+                        if ui.button("Añadir a la nota").clicked() {
+                            append_clicked = true;
+                        }
+                    });
+                }
+
+                if !suggestions.is_empty() {
+                    ui.add_space(8.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("Enlaces sugeridos")
+                                .small()
+                                .strong(),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for name in &suggestions {
+                                if ui
+                                    .selectable_label(false, format!("+ [[{}]]", name))
+                                    .clicked()
+                                {
+                                    insert_choice = Some(name.clone());
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+
+        if save_note_clicked {
+            self.save_ai_as_note();
+        }
+        if append_clicked {
+            self.append_ai_to_note();
+        }
+        if let Some(name) = insert_choice {
+            self.insert_wiki_link(&name);
+        }
     }
 
     fn create_folder(&mut self, name: &str) {
@@ -1966,6 +2205,31 @@ mod tests {
         assert_eq!(mentions.len(), 1);
         assert!(mentions[0].0.ends_with("Mencion.md"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_suggestions_only_include_existing_notes() {
+        let mut index = HashMap::new();
+        index.insert("Fe".to_string(), PathBuf::from("/tmp/Fe.md"));
+        let app = ObsidianApp {
+            ai_result: "Conecta [[Fe]] y [[Inexistente]] y [[Fe|fe]].\n".to_string(),
+            vault_index: index,
+            ..Default::default()
+        };
+        assert_eq!(app.extract_ai_suggestions(), vec!["Fe".to_string()]);
+    }
+
+    #[test]
+    fn insert_wiki_link_at_cursor_marks_dirty() {
+        let mut app = ObsidianApp {
+            selected_note: Some(PathBuf::from("/tmp/Nota.md")),
+            note_content: "Hola".to_string(),
+            wiki_cursor: 4,
+            ..Default::default()
+        };
+        app.insert_wiki_link("Fe");
+        assert_eq!(app.note_content, "Hola [[Fe]]");
+        assert!(app.dirty);
     }
 
     #[test]

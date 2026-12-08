@@ -10,7 +10,7 @@ Aplicación de escritorio para capturar y conectar ideas de prédicas sobre una 
 - Vista previa Markdown con enlaces `[[nota]]`, `[[nota|alias]]` y `[[nota#sección]]` clickeables.
 - Panel de conexiones con enlaces salientes y backlinks; los enlaces rotos se marcan en rojo.
 - Grafo central con zoom, desplazamiento y arrastre de nodos.
-- Panel de IA conectado a cualquier API compatible con OpenAI. Por defecto usa OmniRoute y el modelo `auto/coding:free`.
+- Ventana flotante de IA conectada a cualquier API compatible con OpenAI. Por defecto usa OmniRoute y el modelo `auto/coding:free`.
 - La API key se guarda en el Llavero de macOS, nunca en el código ni en la configuración.
 
 ## Estructura
@@ -61,3 +61,12 @@ La integración de IA requiere una API key y conexión a internet. El botón **P
 - Al escribir `[[` en el editor aparece una barra de notas para insertar un enlace con un clic.
 - El panel **Conexiones** muestra enlaces salientes, backlinks y menciones sin enlace (notas que nombran el título pero no lo enlazan).
 - Al pasar el mouse por un enlace del editor o por un enlace saliente se muestra un resumen de la nota destino.
+
+## Fase 3: IA útil
+
+- La IA recibe contexto relevante: nota actual, etiquetas, backlinks, notas relacionadas y menciones, no solo una lista de títulos.
+- Las respuestas con `[[enlaces]]` se convierten en botones **+ [[Nota]]** para insertarlos en la nota actual.
+- La inserción respeta el cursor, agrega espacios cuando hace falta y actualiza las conexiones al instante.
+- **Guardar como nota** crea una nota nueva con la respuesta.
+- **Añadir a la nota** agrega la respuesta al final de la nota actual bajo `## Sugerencia IA`.
+- Las respuestas se guardan solo cuando tú lo pides; no se escribe nada automáticamente.
