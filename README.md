@@ -1,0 +1,46 @@
+# Notas (Rust)
+
+Aplicación de escritorio para capturar y conectar ideas de prédicas sobre una bóveda de archivos Markdown. Construida con Rust, `eframe` y `egui`, con una interfaz oscura inspirada en Obsidian.
+
+## Funciones
+
+- Abrir una bóveda local y recorrer sus notas `.md` de forma recursiva.
+- Crear notas nuevas y notas diarias con plantilla.
+- Editar, guardar con `Cmd/Ctrl+S` y buscar por título o contenido.
+- Vista previa Markdown con enlaces `[[nota]]`, `[[nota|alias]]` y `[[nota#sección]]` clickeables.
+- Panel de conexiones con enlaces salientes y backlinks; los enlaces rotos se marcan en rojo.
+- Grafo central con zoom, desplazamiento y arrastre de nodos.
+- Panel de IA conectado a cualquier API compatible con OpenAI. Por defecto usa OmniRoute y el modelo `auto/coding:free`.
+- La API key se guarda en el Llavero de macOS, nunca en el código ni en la configuración.
+
+## Estructura
+
+- `src/main.rs`: interfaz `eframe/egui`, estado de la aplicación y pegamento con la UI.
+- `src/lib.rs`: librería `notes_core`.
+- `src/model.rs`: tipos compartidos de notas y enlaces.
+- `src/vault.rs`: recorrido de la bóveda, parseo de enlaces y utilidades de fechas/nombres.
+- `src/ai.rs`: Llavero de macOS y llamada a la API compatible con OpenAI.
+
+La lógica de la bóveda no depende de `egui`, lo que permite reutilizarla en una futura versión web.
+
+## Ejecutar
+
+```bash
+cargo run
+```
+
+Para una captura automática:
+
+```bash
+cargo run -- --screenshot /ruta/captura.png
+```
+
+## Verificar
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+```
+
+La integración de IA requiere una API key y conexión a internet. El botón **Probar** del panel valida la configuración; **Sugerir conexiones** analiza la nota actual y propone vínculos.

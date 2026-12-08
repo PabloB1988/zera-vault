@@ -1,22 +1,24 @@
-use eframe::egui;
 use eframe::Storage;
+use eframe::egui;
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use notes_core::ai::{call_ai, keychain_delete, keychain_get, keychain_set};
+use notes_core::model::NoteLink;
+use notes_core::vault::{
+    collect_markdown as collect_markdown_core, parse_links, parse_wiki_links, sanitize_note_name,
+    timestamp_slug, today_ymd,
+};
 use regex::Regex;
 use screenshots::Screen;
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const VAULT_STORAGE_KEY: &str = "last_vault";
 const AI_BASE_STORAGE_KEY: &str = "ai_base_url";
 const AI_MODEL_STORAGE_KEY: &str = "ai_model";
-const AI_KEY_SERVICE: &str = "obsidian-rebuilt-omniroute";
-const AI_KEY_ACCOUNT: &str = "api-key";
-
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = env::args().collect();
     let mut screenshot_path = None;
@@ -30,14 +32,17 @@ fn main() -> eframe::Result<()> {
     let mut native_options = eframe::NativeOptions::default();
 
     if screenshot_path.is_some() {
-        native_options.viewport = native_options.viewport
+        native_options.viewport = native_options
+            .viewport
             .with_active(false)
             .with_visible(true);
 
         #[cfg(target_os = "windows")]
         {
             use eframe::egui::viewport::WindowLevel;
-            native_options.viewport = native_options.viewport.with_window_level(WindowLevel::AlwaysOnBottom);
+            native_options.viewport = native_options
+                .viewport
+                .with_window_level(WindowLevel::AlwaysOnBottom);
         }
     }
 
@@ -157,134 +162,17 @@ impl Default for ObsidianApp {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Default)]
 enum PanelMode {
+    #[default]
     Explorer,
     Connections,
-}
-
-impl Default for PanelMode {
-    fn default() -> Self { PanelMode::Explorer }
 }
 
 struct GraphNode {
     path: PathBuf,
     pos: egui::Pos2,
     links: Vec<PathBuf>,
-}
-
-#[derive(Clone)]
-struct NoteLink {
-    target_name: String,
-    label: String,
-    target: Option<PathBuf>,
-}
-
-#[derive(Clone)]
-struct WikiLink {
-    target_name: String,
-    label: String,
-}
-
-fn parse_wiki_links(regex: &Regex, content: &str) -> Vec<WikiLink> {
-    regex
-        .captures_iter(content)
-        .filter_map(|cap| cap.get(1).map(|m| m.as_str()))
-        .filter_map(|raw| {
-            let (before_pipe, alias) = match raw.split_once('|') {
-                Some((target, alias)) => (target, Some(alias)),
-                None => (raw, None),
-            };
-            let target_name = before_pipe
-                .split('#')
-                .next()
-                .unwrap_or(before_pipe)
-                .trim()
-                .to_string();
-            if target_name.is_empty() {
-                return None;
-            }
-            let label = alias
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .unwrap_or(raw)
-                .trim()
-                .to_string();
-            Some(WikiLink {
-                target_name,
-                label,
-            })
-        })
-        .collect()
-}
-
-fn parse_links(regex: &Regex, content: &str) -> Vec<String> {
-    parse_wiki_links(regex, content)
-        .into_iter()
-        .map(|link| link.target_name)
-        .collect()
-}
-
-fn civil_from_days(z: i64) -> (i32, u32, u32) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    (
-        (y + if m <= 2 { 1 } else { 0 }) as i32,
-        m as u32,
-        d as u32,
-    )
-}
-
-fn now_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
-}
-
-fn today_ymd() -> (i32, u32, u32) {
-    civil_from_days(now_seconds() / 86400)
-}
-
-fn timestamp_slug() -> String {
-    let secs = now_seconds();
-    let (y, m, d) = civil_from_days(secs / 86400);
-    let sod = secs % 86400;
-    format!(
-        "{:04}-{:02}-{:02}-{:02}{:02}{:02}",
-        y,
-        m,
-        d,
-        sod / 3600,
-        (sod % 3600) / 60,
-        sod % 60
-    )
-}
-
-fn sanitize_note_name(value: &str) -> String {
-    let cleaned: String = value
-        .chars()
-        .map(|c| {
-            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-                '-'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let cleaned = cleaned.trim().trim_matches('.');
-    if cleaned.is_empty() {
-        "Nota".to_string()
-    } else {
-        cleaned.to_string()
-    }
 }
 
 impl eframe::App for ObsidianApp {
@@ -301,17 +189,16 @@ impl eframe::App for ObsidianApp {
 
         if self.screenshot_mode {
             self.frames_passed += 1;
-            if self.frames_passed == 10 {
-                if let Some(path) = &self.screenshot_file {
-                    if let Ok(screens) = Screen::all() {
-                        if let Some(screen) = screens.first() {
-                            if let Ok(image) = screen.capture() {
-                                let _ = image.save(path);
-                            }
-                        }
-                    }
-                    std::process::exit(0);
+            if self.frames_passed == 10
+                && let Some(path) = &self.screenshot_file
+            {
+                if let Ok(screens) = Screen::all()
+                    && let Some(screen) = screens.first()
+                    && let Ok(image) = screen.capture()
+                {
+                    let _ = image.save(path);
                 }
+                std::process::exit(0);
             }
             ctx.request_repaint();
         }
@@ -336,11 +223,11 @@ impl eframe::App for ObsidianApp {
                 });
                 ui.add_space(10.0);
 
-                if ui.button("Abrir Bóveda").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                        self.notes_dir = Some(path);
-                        self.refresh_notes();
-                    }
+                if ui.button("Abrir Bóveda").clicked()
+                    && let Some(path) = rfd::FileDialog::new().pick_folder()
+                {
+                    self.notes_dir = Some(path);
+                    self.refresh_notes();
                 }
 
                 ui.horizontal(|ui| {
@@ -355,7 +242,7 @@ impl eframe::App for ObsidianApp {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_note_name)
-                            .hint_text("Nombre de nota")
+                            .hint_text("Nombre de nota"),
                     );
                     if ui.button("Crear").clicked() {
                         let name = self.new_note_name.clone();
@@ -366,8 +253,7 @@ impl eframe::App for ObsidianApp {
 
                 ui.horizontal(|ui| {
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.search_query)
-                            .hint_text("Buscar...")
+                        egui::TextEdit::singleline(&mut self.search_query).hint_text("Buscar..."),
                     );
                     if !self.search_query.is_empty() && ui.button("×").clicked() {
                         self.search_query.clear();
@@ -446,7 +332,7 @@ impl eframe::App for ObsidianApp {
                         ui.add(
                             egui::TextEdit::multiline(&mut content)
                                 .desired_width(f32::INFINITY)
-                                .font(egui::TextStyle::Monospace)
+                                .font(egui::TextStyle::Monospace),
                         );
                         if content != before {
                             self.dirty = true;
@@ -482,30 +368,7 @@ impl eframe::App for ObsidianApp {
 
 impl ObsidianApp {
     fn collect_markdown(dir: &Path, out: &mut Vec<PathBuf>) {
-        let entries = match fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(_) => return,
-        };
-
-        for entry in entries.flatten() {
-            let file_type = match entry.file_type() {
-                Ok(file_type) => file_type,
-                Err(_) => continue,
-            };
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with('.') {
-                continue;
-            }
-
-            let path = entry.path();
-            if file_type.is_dir() {
-                Self::collect_markdown(&path, out);
-            } else if file_type.is_file()
-                && path.extension().and_then(|e| e.to_str()) == Some("md")
-            {
-                out.push(path);
-            }
-        }
+        collect_markdown_core(dir, out);
     }
 
     fn refresh_notes(&mut self) {
@@ -524,14 +387,14 @@ impl ObsidianApp {
         }
         self.notes = notes;
 
-        if let Some(selected) = self.selected_note.clone() {
-            if !self.notes.contains(&selected) {
-                self.selected_note = None;
-                self.note_content.clear();
-                self.outgoing.clear();
-                self.backlinks.clear();
-                self.dirty = false;
-            }
+        if let Some(selected) = self.selected_note.clone()
+            && !self.notes.contains(&selected)
+        {
+            self.selected_note = None;
+            self.note_content.clear();
+            self.outgoing.clear();
+            self.backlinks.clear();
+            self.dirty = false;
         }
 
         self.reindex();
@@ -544,7 +407,9 @@ impl ObsidianApp {
 
         for path in &self.notes {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                self.vault_index.entry(stem.to_string()).or_insert_with(|| path.clone());
+                self.vault_index
+                    .entry(stem.to_string())
+                    .or_insert_with(|| path.clone());
             }
         }
 
@@ -559,10 +424,13 @@ impl ObsidianApp {
             self.note_links.insert(path.clone(), resolved);
         }
 
-        if let Some(selected) = &self.selected_note {
-            if let Some(content) = self.note_contents.get(selected).cloned() {
-                self.update_links_from_content(&content);
-            }
+        if let Some(content) = self
+            .selected_note
+            .as_ref()
+            .and_then(|selected| self.note_contents.get(selected))
+            .cloned()
+        {
+            self.update_links_from_content(&content);
         }
 
         self.rebuild_graph();
@@ -570,7 +438,8 @@ impl ObsidianApp {
     }
 
     fn rebuild_graph(&mut self) {
-        let previous: HashMap<PathBuf, egui::Pos2> = self.graph_nodes
+        let previous: HashMap<PathBuf, egui::Pos2> = self
+            .graph_nodes
             .iter()
             .map(|node| (node.path.clone(), node.pos))
             .collect();
@@ -579,7 +448,8 @@ impl ObsidianApp {
             self.graph_needs_fit = true;
         }
 
-        self.graph_nodes = self.notes
+        self.graph_nodes = self
+            .notes
             .iter()
             .enumerate()
             .map(|(i, path)| {
@@ -787,11 +657,7 @@ impl ObsidianApp {
             self.commonmark_cache.add_link_hook(key.clone());
         }
 
-        CommonMarkViewer::new("note_viewer").show(
-            ui,
-            &mut self.commonmark_cache,
-            &markdown,
-        );
+        CommonMarkViewer::new("note_viewer").show(ui, &mut self.commonmark_cache, &markdown);
 
         let clicked = links
             .iter()
@@ -830,10 +696,7 @@ impl ObsidianApp {
     }
 
     fn poll_ai(&mut self) {
-        let received = self
-            .ai_rx
-            .as_ref()
-            .map(|receiver| receiver.try_recv());
+        let received = self.ai_rx.as_ref().map(|receiver| receiver.try_recv());
 
         match received {
             Some(Ok(Ok(text))) => {
@@ -872,7 +735,10 @@ impl ObsidianApp {
             .notes
             .iter()
             .take(150)
-            .filter_map(|path| path.file_stem().map(|stem| stem.to_string_lossy().to_string()))
+            .filter_map(|path| {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().to_string())
+            })
             .collect::<Vec<_>>()
             .join("\n- ");
 
@@ -946,15 +812,9 @@ impl ObsidianApp {
 
         ui.add_space(6.0);
         ui.label("Base URL");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.ai_base_url)
-                .desired_width(f32::INFINITY),
-        );
+        ui.add(egui::TextEdit::singleline(&mut self.ai_base_url).desired_width(f32::INFINITY));
         ui.label("Modelo");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.ai_model)
-                .desired_width(f32::INFINITY),
-        );
+        ui.add(egui::TextEdit::singleline(&mut self.ai_model).desired_width(f32::INFINITY));
 
         ui.separator();
         ui.label("Pregunta o instrucción (opcional)");
@@ -1119,9 +979,7 @@ impl ObsidianApp {
             }
 
             ui.add_space(14.0);
-            ui.label(
-                egui::RichText::new(format!("Backlinks ({})", self.backlinks.len())).strong(),
-            );
+            ui.label(egui::RichText::new(format!("Backlinks ({})", self.backlinks.len())).strong());
             ui.separator();
 
             if self.backlinks.is_empty() {
@@ -1183,10 +1041,7 @@ impl ObsidianApp {
         }
 
         let available = ui.available_size();
-        let canvas_size = egui::vec2(
-            available.x.max(80.0),
-            (available.y - 22.0).max(80.0),
-        );
+        let canvas_size = egui::vec2(available.x.max(80.0), (available.y - 22.0).max(80.0));
         let (rect, response) = ui.allocate_exact_size(canvas_size, egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         let center = rect.center();
@@ -1260,7 +1115,8 @@ impl ObsidianApp {
             self.graph_panning = false;
         }
 
-        let positions: HashMap<PathBuf, egui::Pos2> = self.graph_nodes
+        let positions: HashMap<PathBuf, egui::Pos2> = self
+            .graph_nodes
             .iter()
             .map(|node| {
                 (
@@ -1276,7 +1132,9 @@ impl ObsidianApp {
                 if node.path >= *target_path {
                     continue;
                 }
-                if let (Some(from), Some(to)) = (positions.get(&node.path), positions.get(target_path)) {
+                if let (Some(from), Some(to)) =
+                    (positions.get(&node.path), positions.get(target_path))
+                {
                     let involved = selected == Some(&node.path) || selected == Some(target_path);
                     painter.line_segment(
                         [*from, *to],
@@ -1294,15 +1152,17 @@ impl ObsidianApp {
         }
 
         let mut node_to_load = None;
-        if response.clicked() {
-            if let Some(pointer) = response.interact_pointer_pos().or_else(|| response.hover_pos()) {
-                for node in &self.graph_nodes {
-                    let pos = positions.get(&node.path).copied().unwrap_or(center);
-                    let radius = (16.0 * self.graph_zoom).clamp(10.0, 22.0) + 4.0;
-                    if (pointer - pos).length() <= radius {
-                        node_to_load = Some(node.path.clone());
-                        break;
-                    }
+        if response.clicked()
+            && let Some(pointer) = response
+                .interact_pointer_pos()
+                .or_else(|| response.hover_pos())
+        {
+            for node in &self.graph_nodes {
+                let pos = positions.get(&node.path).copied().unwrap_or(center);
+                let radius = (16.0 * self.graph_zoom).clamp(10.0, 22.0) + 4.0;
+                if (pointer - pos).length() <= radius {
+                    node_to_load = Some(node.path.clone());
+                    break;
                 }
             }
         }
@@ -1316,7 +1176,10 @@ impl ObsidianApp {
                 .unwrap_or(false);
             let neighbor = selected
                 .map(|s| {
-                    self.note_links.get(s).map(|v| v.contains(&node.path)).unwrap_or(false)
+                    self.note_links
+                        .get(s)
+                        .map(|v| v.contains(&node.path))
+                        .unwrap_or(false)
                         || node.links.contains(s)
                 })
                 .unwrap_or(false);
@@ -1335,7 +1198,10 @@ impl ObsidianApp {
                 painter.add(egui::Shape::circle_stroke(
                     pos,
                     radius + 3.0,
-                    egui::Stroke::new(2.0_f32, egui::Color32::from_rgba_unmultiplied(255, 215, 100, 110)),
+                    egui::Stroke::new(
+                        2.0_f32,
+                        egui::Color32::from_rgba_unmultiplied(255, 215, 100, 110),
+                    ),
                 ));
             }
 
@@ -1373,130 +1239,12 @@ impl ObsidianApp {
 
         ui.add_space(3.0);
         ui.label(
-            egui::RichText::new("Clic: abrir · Arrastra nodo: mover · Arrastra fondo: desplazar · Ctrl+rueda: zoom")
-                .weak()
-                .small(),
+            egui::RichText::new(
+                "Clic: abrir · Arrastra nodo: mover · Arrastra fondo: desplazar · Ctrl+rueda: zoom",
+            )
+            .weak()
+            .small(),
         );
-    }
-}
-
-fn keychain_get() -> Result<Option<String>, String> {
-    let output = Command::new("security")
-        .args([
-            "find-generic-password",
-            "-s",
-            AI_KEY_SERVICE,
-            "-a",
-            AI_KEY_ACCOUNT,
-            "-w",
-        ])
-        .output()
-        .map_err(|err| format!("No se pudo leer el Llavero: {}", err))?;
-
-    if output.status.success() {
-        let key = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Ok(if key.is_empty() { None } else { Some(key) })
-    } else {
-        Ok(None)
-    }
-}
-
-fn keychain_set(key: &str) -> Result<(), String> {
-    let status = Command::new("security")
-        .args([
-            "add-generic-password",
-            "-U",
-            "-s",
-            AI_KEY_SERVICE,
-            "-a",
-            AI_KEY_ACCOUNT,
-            "-w",
-            key,
-        ])
-        .status()
-        .map_err(|err| format!("No se pudo escribir en el Llavero: {}", err))?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err("El Llavero rechazó la operación".to_string())
-    }
-}
-
-fn keychain_delete() -> Result<(), String> {
-    let status = Command::new("security")
-        .args([
-            "delete-generic-password",
-            "-s",
-            AI_KEY_SERVICE,
-            "-a",
-            AI_KEY_ACCOUNT,
-        ])
-        .status()
-        .map_err(|err| format!("No se pudo borrar del Llavero: {}", err))?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err("No había una clave guardada para borrar".to_string())
-    }
-}
-
-fn call_ai(base_url: &str, api_key: &str, model: &str, prompt: &str) -> Result<String, String> {
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let agent = ureq::AgentBuilder::new()
-        .timeout_read(Duration::from_secs(90))
-        .timeout_write(Duration::from_secs(30))
-        .build();
-
-    let response = agent
-        .post(&url)
-        .set("Authorization", &format!("Bearer {}", api_key))
-        .set("Content-Type", "application/json")
-        .send_json(ureq::json!({
-            "model": model,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "Eres un asistente para preparar prédicas. Responde en español, sin emojis ni símbolos decorativos."
-                },
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ],
-            "max_tokens": 800,
-            "temperature": 0.4
-        }));
-
-    let response = match response {
-        Ok(response) => response,
-        Err(ureq::Error::Status(code, response)) => {
-            let body = response.into_string().unwrap_or_default();
-            let preview: String = body.chars().take(300).collect();
-            return Err(format!("HTTP {}: {}", code, preview));
-        }
-        Err(err) => return Err(format!("Error de red: {}", err)),
-    };
-
-    let body = response
-        .into_string()
-        .map_err(|err| format!("No se pudo leer la respuesta: {}", err))?;
-    let json: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|err| format!("Respuesta inválida: {}", err))?;
-
-    let content = json["choices"][0]["message"]["content"]
-        .as_str()
-        .or_else(|| json["choices"][0]["message"]["reasoning"].as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-
-    if content.is_empty() {
-        let preview: String = body.chars().take(300).collect();
-        Err(format!("La IA no devolvió texto: {}", preview))
-    } else {
-        Ok(content)
     }
 }
 
@@ -1507,10 +1255,7 @@ mod tests {
     #[test]
     fn parse_links_handles_alias_and_heading() {
         let regex = Regex::new(r"\[\[([^\]]+)\]\]").unwrap();
-        let links = parse_links(
-            &regex,
-            "[[Fe]] y [[Gracia|regalo]] y [[Oracion#punto]]",
-        );
+        let links = parse_links(&regex, "[[Fe]] y [[Gracia|regalo]] y [[Oracion#punto]]");
         assert_eq!(links, vec!["Fe", "Gracia", "Oracion"]);
     }
 
@@ -1546,7 +1291,7 @@ mod tests {
 
     #[test]
     fn civil_from_days_matches_epoch() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(notes_core::vault::civil_from_days(0), (1970, 1, 1));
     }
 
     #[test]
@@ -1574,8 +1319,10 @@ mod tests {
 
     #[test]
     fn preview_markdown_turns_wiki_links_into_hooked_links() {
-        let mut app = ObsidianApp::default();
-        app.note_content = "[[Fe]] y [[Gracia|regalo]]".to_string();
+        let app = ObsidianApp {
+            note_content: "[[Fe]] y [[Gracia|regalo]]".to_string(),
+            ..Default::default()
+        };
         let (markdown, links) = app.build_preview_markdown();
         assert!(markdown.contains("[Fe](wiki:0)"));
         assert!(markdown.contains("[regalo](wiki:1)"));

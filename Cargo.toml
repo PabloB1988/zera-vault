@@ -3,6 +3,10 @@ name = "app"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "notes_core"
+path = "src/lib.rs"
+
 [dependencies]
 eframe = { version = "0.27", features = ["persistence"] }
 egui = "0.27"
