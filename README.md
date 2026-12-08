@@ -19,7 +19,7 @@ Aplicación de escritorio para capturar y conectar ideas de prédicas sobre una 
 - `src/lib.rs`: librería `notes_core`.
 - `src/model.rs`: tipos compartidos de notas y enlaces.
 - `src/vault.rs`: recorrido de la bóveda, parseo de enlaces y utilidades de fechas/nombres.
-- `src/ai.rs`: Llavero de macOS y llamada a la API compatible con OpenAI.
+- `src/ai.rs`: Llavero de macOS, llamada normal y streaming SSE a la API compatible con OpenAI.
 
 La lógica de la bóveda no depende de `egui`, lo que permite reutilizarla en una futura versión web.
 
@@ -70,3 +70,12 @@ La integración de IA requiere una API key y conexión a internet. El botón **P
 - **Guardar como nota** crea una nota nueva con la respuesta.
 - **Añadir a la nota** agrega la respuesta al final de la nota actual bajo `## Sugerencia IA`.
 - Las respuestas se guardan solo cuando tú lo pides; no se escribe nada automáticamente.
+- La respuesta llega en streaming cuando el proveedor lo soporta; si no, se acepta una respuesta JSON normal.
+
+## Fase 3: ajustes y apariencia
+
+- Pestaña **Ajustes** en la barra lateral.
+- Tema **Oscuro** o **Claro**; el grafo adapta sus colores.
+- Tamaño de letra ajustable entre 10 y 22 puntos, aplicado al instante.
+- Configuración de IA reutilizable: API key, Llavero, Base URL, modelo y botón **Probar**.
+- El tema y el tamaño de letra se guardan al cerrar la aplicación.

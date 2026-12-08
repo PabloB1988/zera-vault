@@ -1,7 +1,7 @@
 use eframe::Storage;
 use eframe::egui;
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use notes_core::ai::{call_ai, keychain_delete, keychain_get, keychain_set};
+use notes_core::ai::{keychain_delete, keychain_get, keychain_set, stream_ai};
 use notes_core::model::NoteLink;
 use notes_core::vault::{
     collect_markdown as collect_markdown_core, contains_word, extract_tags, parse_links,
@@ -20,6 +20,21 @@ use std::time::Duration;
 const VAULT_STORAGE_KEY: &str = "last_vault";
 const AI_BASE_STORAGE_KEY: &str = "ai_base_url";
 const AI_MODEL_STORAGE_KEY: &str = "ai_model";
+const THEME_STORAGE_KEY: &str = "theme_mode";
+const FONT_SIZE_STORAGE_KEY: &str = "ui_font_size";
+
+enum AiMessage {
+    Delta(String),
+    Done,
+}
+
+#[derive(Clone, Copy, PartialEq, Default)]
+enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = env::args().collect();
     let mut screenshot_path = None;
@@ -73,6 +88,18 @@ fn main() -> eframe::Result<()> {
                 }
                 if let Some(model) = eframe::get_value::<String>(storage, AI_MODEL_STORAGE_KEY) {
                     app.ai_model = model;
+                }
+                if let Some(theme) = eframe::get_value::<String>(storage, THEME_STORAGE_KEY) {
+                    app.theme = if theme == "light" {
+                        ThemeMode::Light
+                    } else {
+                        ThemeMode::Dark
+                    };
+                }
+                if let Some(size) = eframe::get_value::<f32>(storage, FONT_SIZE_STORAGE_KEY)
+                    && (10.0..=22.0).contains(&size)
+                {
+                    app.ui_font_size = size;
                 }
             }
             app.load_saved_ai_key();
@@ -133,7 +160,9 @@ struct ObsidianApp {
     ai_suggested_links: Vec<String>,
     ai_status: String,
     ai_pending: bool,
-    ai_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    ai_rx: Option<mpsc::Receiver<Result<AiMessage, String>>>,
+    theme: ThemeMode,
+    ui_font_size: f32,
 }
 
 impl Default for ObsidianApp {
@@ -186,6 +215,8 @@ impl Default for ObsidianApp {
             ai_status: String::new(),
             ai_pending: false,
             ai_rx: None,
+            theme: ThemeMode::Dark,
+            ui_font_size: 14.0,
         }
     }
 }
@@ -195,6 +226,7 @@ enum PanelMode {
     #[default]
     Explorer,
     Connections,
+    Settings,
 }
 
 struct GraphNode {
@@ -205,6 +237,7 @@ struct GraphNode {
 
 impl eframe::App for ObsidianApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.apply_appearance(ctx);
         self.poll_ai();
         if self.ai_pending {
             ctx.request_repaint_after(Duration::from_millis(150));
@@ -307,9 +340,10 @@ impl eframe::App for ObsidianApp {
 
                 ui.separator();
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.panel_mode, PanelMode::Explorer, "Archivos");
                     ui.selectable_value(&mut self.panel_mode, PanelMode::Connections, "Conexiones");
+                    ui.selectable_value(&mut self.panel_mode, PanelMode::Settings, "Ajustes");
                 });
                 if ui.button("🕸 Abrir grafo").clicked() {
                     self.show_graph_view = true;
@@ -329,6 +363,7 @@ impl eframe::App for ObsidianApp {
                 match self.panel_mode {
                     PanelMode::Explorer => self.show_explorer(ui),
                     PanelMode::Connections => self.show_connections(ui),
+                    PanelMode::Settings => self.show_settings(ui),
                 }
 
                 if !self.status.is_empty() {
@@ -400,6 +435,12 @@ impl eframe::App for ObsidianApp {
         }
         eframe::set_value(storage, AI_BASE_STORAGE_KEY, &self.ai_base_url);
         eframe::set_value(storage, AI_MODEL_STORAGE_KEY, &self.ai_model);
+        let theme = match self.theme {
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        };
+        eframe::set_value(storage, THEME_STORAGE_KEY, &theme);
+        eframe::set_value(storage, FONT_SIZE_STORAGE_KEY, &self.ui_font_size);
     }
 }
 
@@ -933,6 +974,33 @@ impl ObsidianApp {
         }
     }
 
+    fn apply_appearance(&self, ctx: &egui::Context) {
+        let mut style = (*ctx.style()).clone();
+        style.visuals = match self.theme {
+            ThemeMode::Dark => egui::Visuals::dark(),
+            ThemeMode::Light => egui::Visuals::light(),
+        };
+        let size = self.ui_font_size;
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(size));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(size));
+        style.text_styles.insert(
+            egui::TextStyle::Heading,
+            egui::FontId::proportional(size + 7.0),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Small,
+            egui::FontId::proportional((size - 2.0).max(9.0)),
+        );
+        style
+            .text_styles
+            .insert(egui::TextStyle::Monospace, egui::FontId::monospace(size));
+        ctx.set_style(style);
+    }
+
     fn load_saved_ai_key(&mut self) {
         match keychain_get() {
             Ok(Some(key)) => self.ai_api_key = key,
@@ -954,28 +1022,49 @@ impl ObsidianApp {
         };
     }
 
-    fn poll_ai(&mut self) {
-        let received = self.ai_rx.as_ref().map(|receiver| receiver.try_recv());
+    fn delete_ai_key(&mut self) {
+        self.ai_api_key.clear();
+        self.ai_status = match keychain_delete() {
+            Ok(()) => "Clave eliminada del Llavero".to_string(),
+            Err(err) => err,
+        };
+    }
 
-        match received {
-            Some(Ok(Ok(text))) => {
-                self.ai_result = text;
-                self.ai_suggested_links = self.extract_ai_suggestions();
-                self.ai_status = "Respuesta lista".to_string();
-                self.ai_pending = false;
-                self.ai_rx = None;
+    fn poll_ai(&mut self) {
+        let Some(receiver) = self.ai_rx.take() else {
+            return;
+        };
+        let mut finished = false;
+        loop {
+            match receiver.try_recv() {
+                Ok(Ok(AiMessage::Delta(delta))) => {
+                    self.ai_result.push_str(&delta);
+                    self.ai_status = "Recibiendo respuesta...".to_string();
+                }
+                Ok(Ok(AiMessage::Done)) => {
+                    self.ai_suggested_links = self.extract_ai_suggestions();
+                    self.ai_status = "Respuesta lista".to_string();
+                    self.ai_pending = false;
+                    finished = true;
+                    break;
+                }
+                Ok(Err(err)) => {
+                    self.ai_status = err;
+                    self.ai_pending = false;
+                    finished = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.ai_status = "La consulta se interrumpió".to_string();
+                    self.ai_pending = false;
+                    finished = true;
+                    break;
+                }
             }
-            Some(Ok(Err(err))) => {
-                self.ai_status = err;
-                self.ai_pending = false;
-                self.ai_rx = None;
-            }
-            Some(Err(mpsc::TryRecvError::Disconnected)) => {
-                self.ai_status = "La consulta se interrumpió".to_string();
-                self.ai_pending = false;
-                self.ai_rx = None;
-            }
-            _ => {}
+        }
+        if !finished {
+            self.ai_rx = Some(receiver);
         }
     }
 
@@ -1229,7 +1318,14 @@ impl ObsidianApp {
         self.ai_status = "Consultando OmniRoute...".to_string();
 
         std::thread::spawn(move || {
-            let _ = sender.send(call_ai(&base_url, &key, &model, &prompt));
+            let stream_sender = sender.clone();
+            let result = stream_ai(&base_url, &key, &model, &prompt, |delta| {
+                let _ = stream_sender.send(Ok(AiMessage::Delta(delta.to_string())));
+            });
+            let _ = match result {
+                Ok(()) => sender.send(Ok(AiMessage::Done)),
+                Err(err) => sender.send(Err(err)),
+            };
         });
     }
 
@@ -1252,7 +1348,7 @@ impl ObsidianApp {
         }
     }
 
-    fn show_ai_panel(&mut self, ui: &mut egui::Ui) {
+    fn show_ai_config(&mut self, ui: &mut egui::Ui) {
         ui.label(
             egui::RichText::new("OmniRoute / API compatible con OpenAI")
                 .small()
@@ -1267,9 +1363,12 @@ impl ObsidianApp {
                 .desired_width(ui.available_width())
                 .hint_text("sk-..."),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Guardar en Llavero").clicked() {
                 self.save_ai_key();
+            }
+            if ui.button("Borrar del Llavero").clicked() {
+                self.delete_ai_key();
             }
             if !self.ai_pending && ui.button("Probar").clicked() {
                 self.ask_ai(false);
@@ -1283,7 +1382,39 @@ impl ObsidianApp {
         );
         ui.label("Modelo");
         ui.add(egui::TextEdit::singleline(&mut self.ai_model).desired_width(ui.available_width()));
+    }
 
+    fn show_settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Ajustes");
+        ui.separator();
+
+        ui.label(egui::RichText::new("Apariencia").strong());
+        ui.label("Tema");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.theme, ThemeMode::Dark, "Oscuro");
+            ui.selectable_value(&mut self.theme, ThemeMode::Light, "Claro");
+        });
+        ui.add_space(6.0);
+        ui.label("Tamaño de letra");
+        ui.add(egui::Slider::new(&mut self.ui_font_size, 10.0..=22.0).step_by(1.0));
+        ui.label(
+            egui::RichText::new("Este texto cambia al instante para que pruebes el tamaño.")
+                .small(),
+        );
+
+        ui.separator();
+        ui.label(egui::RichText::new("Asistente IA").strong());
+        self.show_ai_config(ui);
+        ui.separator();
+        ui.label(
+            egui::RichText::new("Los ajustes de tema y tamaño se guardan al cerrar la app.")
+                .small()
+                .weak(),
+        );
+    }
+
+    fn show_ai_panel(&mut self, ui: &mut egui::Ui) {
+        self.show_ai_config(ui);
         ui.separator();
         ui.label("Pregunta o instrucción (opcional)");
         ui.add(
@@ -1894,12 +2025,28 @@ impl ObsidianApp {
         let (rect, response) = ui.allocate_exact_size(canvas_size, egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         let center = rect.center();
+        let dark = self.theme == ThemeMode::Dark;
 
-        painter.rect_filled(rect, 6.0, egui::Color32::from_gray(16));
+        painter.rect_filled(
+            rect,
+            6.0,
+            if dark {
+                egui::Color32::from_gray(16)
+            } else {
+                egui::Color32::from_gray(246)
+            },
+        );
         painter.rect_stroke(
             rect,
             6.0,
-            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(45)),
+            egui::Stroke::new(
+                1.0_f32,
+                if dark {
+                    egui::Color32::from_gray(45)
+                } else {
+                    egui::Color32::from_gray(200)
+                },
+            ),
         );
 
         if self.graph_needs_fit {
@@ -1992,7 +2139,11 @@ impl ObsidianApp {
                             if involved {
                                 egui::Color32::from_rgb(220, 190, 110)
                             } else {
-                                egui::Color32::from_gray(75)
+                                if dark {
+                                    egui::Color32::from_gray(75)
+                                } else {
+                                    egui::Color32::from_gray(160)
+                                }
                             },
                         ),
                     );
@@ -2058,7 +2209,14 @@ impl ObsidianApp {
             painter.add(egui::Shape::circle_stroke(
                 pos,
                 radius,
-                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(30)),
+                egui::Stroke::new(
+                    1.0_f32,
+                    if dark {
+                        egui::Color32::from_gray(30)
+                    } else {
+                        egui::Color32::from_gray(80)
+                    },
+                ),
             ));
 
             let stem = node
@@ -2077,7 +2235,11 @@ impl ObsidianApp {
                 egui::Align2::CENTER_TOP,
                 label,
                 egui::FontId::proportional(11.0),
-                egui::Color32::from_gray(225),
+                if dark {
+                    egui::Color32::from_gray(225)
+                } else {
+                    egui::Color32::from_gray(35)
+                },
             );
         }
 
@@ -2156,7 +2318,7 @@ mod tests {
     #[ignore]
     fn ai_smoke_test() {
         let key = std::env::var("OMNI_TEST_KEY").expect("OMNI_TEST_KEY");
-        let answer = call_ai(
+        let answer = notes_core::ai::call_ai(
             "https://omni.palito-77-216-139-36.sslip.io/api/v1",
             &key,
             "auto/coding:free",
