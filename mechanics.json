@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "values": [
+    {
+      "name": "save on edit",
+      "group": "editor",
+      "value": false,
+      "estimated": true
+    },
+    {
+      "name": "default view",
+      "group": "ui",
+      "value": "dark",
+      "estimated": true
+    }
+  ]
+}
