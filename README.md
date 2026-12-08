@@ -54,3 +54,10 @@ La integración de IA requiere una API key y conexión a internet. El botón **P
 - Etiquetas `#tag` detectadas automáticamente y filtro por etiqueta.
 - Búsqueda por nombre y contenido, con conteo de resultados.
 - Nota diaria con plantilla de ideas, conexiones y próximo paso.
+
+## Fase 2: conexiones
+
+- El asistente de IA es una ventana flotante que se abre y cierra con **✨ Asistente IA**; ya no ocupa un panel fijo.
+- Al escribir `[[` en el editor aparece una barra de notas para insertar un enlace con un clic.
+- El panel **Conexiones** muestra enlaces salientes, backlinks y menciones sin enlace (notas que nombran el título pero no lo enlazan).
+- Al pasar el mouse por un enlace del editor o por un enlace saliente se muestra un resumen de la nota destino.

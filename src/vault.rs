@@ -98,6 +98,77 @@ pub fn sanitize_note_name(value: &str) -> String {
     }
 }
 
+/// Devuelve el inicio (byte) y el texto del enlace incompleto `[[...` antes del cursor.
+pub fn wiki_query_at(content: &str, cursor_char: usize) -> Option<(usize, String)> {
+    let cursor_byte = content
+        .char_indices()
+        .nth(cursor_char)
+        .map(|(index, _)| index)
+        .unwrap_or(content.len());
+    let prefix = &content[..cursor_byte];
+    let start = prefix.rfind("[[")?;
+    let after = &prefix[start + 2..];
+    if after.contains("]]") || after.contains('\n') || after.contains('[') || after.contains(']') {
+        return None;
+    }
+    let query = after
+        .split(['|', '#'])
+        .next()
+        .unwrap_or(after)
+        .trim()
+        .to_string();
+    Some((start, query))
+}
+
+/// Reemplaza el `[[consulta` por `[[nombre]]` y devuelve el contenido y el cursor nuevo.
+pub fn replace_wiki_query(
+    content: &str,
+    start: usize,
+    cursor_byte: usize,
+    name: &str,
+) -> (String, usize) {
+    let mut end = cursor_byte;
+    if content[end..].starts_with("]]") {
+        end += 2;
+    }
+    let insertion = format!("[[{}]]", name);
+    let mut updated = String::with_capacity(content.len() + insertion.len());
+    updated.push_str(&content[..start]);
+    updated.push_str(&insertion);
+    updated.push_str(&content[end..]);
+    let cursor = updated[..start + insertion.len()].chars().count();
+    (updated, cursor)
+}
+
+/// Busca una palabra completa, sin distinguir mayúsculas.
+pub fn contains_word(content: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let haystack = content.to_lowercase();
+    let needle = needle.to_lowercase();
+    let mut offset = 0;
+    while let Some(found) = haystack[offset..].find(&needle) {
+        let start = offset + found;
+        let end = start + needle.len();
+        let before_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .map(|c| !c.is_alphanumeric() && c != '_')
+            .unwrap_or(true);
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .map(|c| !c.is_alphanumeric() && c != '_')
+            .unwrap_or(true);
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
 pub fn collect_markdown(dir: &Path, out: &mut Vec<PathBuf>) {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -142,6 +213,27 @@ pub fn extract_tags(content: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wiki_query_detects_open_link_and_replaces_it() {
+        let content = "Hola [[Fe";
+        let (start, query) = wiki_query_at(content, content.chars().count()).unwrap();
+        assert_eq!(start, 5);
+        assert_eq!(query, "Fe");
+        assert!(wiki_query_at("[[Fe]]", 6).is_none());
+
+        let (updated, cursor) = replace_wiki_query("[[Fe]]", 0, 4, "Fe");
+        assert_eq!(updated, "[[Fe]]");
+        assert_eq!(cursor, 6);
+    }
+
+    #[test]
+    fn contains_word_respects_boundaries() {
+        assert!(contains_word("La fe mueve montañas", "fe"));
+        assert!(contains_word("FE", "fe"));
+        assert!(!contains_word("fiesta", "fe"));
+        assert!(!contains_word("fe_extra", "fe"));
+    }
 
     #[test]
     fn extract_tags_ignores_headings_and_deduplicates() {
