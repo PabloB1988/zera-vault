@@ -47,9 +47,10 @@ La integración de IA requiere una API key y conexión a internet. El botón **P
 
 ## Fase 1: captura y organización
 
-- Captura rápida con `Cmd/Ctrl+K`: crea una nota nueva sin salir de la nota actual.
+- Captura rápida con `Cmd/Ctrl+K`: abre el cuadro con el cursor listo para escribir.
+- `Cmd/Ctrl+Enter` guarda la captura; la primera línea se usa como título y el resto como cuerpo, sin duplicar texto.
 - Crear carpetas desde la barra lateral.
-- Renombrar y eliminar notas con clic derecho en la lista.
+- Renombrar y eliminar notas con clic derecho en la lista; al renombrar se guardan antes los cambios pendientes.
 - Etiquetas `#tag` detectadas automáticamente y filtro por etiqueta.
 - Búsqueda por nombre y contenido, con conteo de resultados.
 - Nota diaria con plantilla de ideas, conexiones y próximo paso.
