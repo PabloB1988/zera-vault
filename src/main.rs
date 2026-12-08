@@ -29,7 +29,12 @@ fn main() -> eframe::Result<()> {
         }
     }
 
-    let mut native_options = eframe::NativeOptions::default();
+    let mut native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1200.0, 780.0])
+            .with_min_inner_size([900.0, 600.0]),
+        ..Default::default()
+    };
 
     if screenshot_path.is_some() {
         native_options.viewport = native_options
@@ -223,9 +228,9 @@ impl eframe::App for ObsidianApp {
             ctx.request_repaint();
         }
 
-        egui::SidePanel::left("file_explorer")
+        egui::SidePanel::left("file_explorer_v2")
             .resizable(true)
-            .default_width(200.0)
+            .default_width(260.0)
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(10.0);
@@ -262,7 +267,8 @@ impl eframe::App for ObsidianApp {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_note_name)
-                            .hint_text("Nombre de nota"),
+                            .hint_text("Nombre de nota")
+                            .desired_width(140.0),
                     );
                     if ui.button("Crear").clicked() {
                         let name = self.new_note_name.clone();
@@ -273,7 +279,8 @@ impl eframe::App for ObsidianApp {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_folder_name)
-                            .hint_text("Nueva carpeta"),
+                            .hint_text("Nueva carpeta")
+                            .desired_width(120.0),
                     );
                     if ui.button("＋ Carpeta").clicked() {
                         let name = self.new_folder_name.clone();
@@ -319,9 +326,9 @@ impl eframe::App for ObsidianApp {
             });
 
         if self.ai_visible {
-            egui::SidePanel::right("ai_panel")
+            egui::SidePanel::right("ai_panel_v2")
                 .resizable(true)
-                .default_width(330.0)
+                .default_width(300.0)
                 .show(ctx, |ui| self.show_ai_panel(ui));
         }
 
@@ -361,7 +368,7 @@ impl eframe::App for ObsidianApp {
                         let before = content.clone();
                         ui.add(
                             egui::TextEdit::multiline(&mut content)
-                                .desired_width(f32::INFINITY)
+                                .desired_width(ui.available_width())
                                 .font(egui::TextStyle::Monospace),
                         );
                         if content != before {
@@ -832,7 +839,7 @@ impl ObsidianApp {
         ui.add(
             egui::TextEdit::singleline(&mut self.ai_api_key)
                 .password(true)
-                .desired_width(f32::INFINITY)
+                .desired_width(ui.available_width())
                 .hint_text("sk-..."),
         );
         ui.horizontal(|ui| {
@@ -846,16 +853,18 @@ impl ObsidianApp {
 
         ui.add_space(6.0);
         ui.label("Base URL");
-        ui.add(egui::TextEdit::singleline(&mut self.ai_base_url).desired_width(f32::INFINITY));
+        ui.add(
+            egui::TextEdit::singleline(&mut self.ai_base_url).desired_width(ui.available_width()),
+        );
         ui.label("Modelo");
-        ui.add(egui::TextEdit::singleline(&mut self.ai_model).desired_width(f32::INFINITY));
+        ui.add(egui::TextEdit::singleline(&mut self.ai_model).desired_width(ui.available_width()));
 
         ui.separator();
         ui.label("Pregunta o instrucción (opcional)");
         ui.add(
             egui::TextEdit::multiline(&mut self.ai_question)
                 .desired_rows(2)
-                .desired_width(f32::INFINITY)
+                .desired_width(ui.available_width())
                 .hint_text("Ej: dame un bosquejo o conecta esta idea con otra nota"),
         );
 
@@ -1029,7 +1038,7 @@ impl ObsidianApp {
                 ui.add(
                     egui::TextEdit::multiline(&mut self.quick_capture_text)
                         .desired_rows(7)
-                        .desired_width(f32::INFINITY)
+                        .desired_width(ui.available_width())
                         .hint_text("Escribe aquí..."),
                 );
                 ui.horizontal(|ui| {
