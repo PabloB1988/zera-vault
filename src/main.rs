@@ -15,7 +15,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const VAULT_STORAGE_KEY: &str = "last_vault";
 const AI_BASE_STORAGE_KEY: &str = "ai_base_url";
@@ -132,6 +132,7 @@ struct ObsidianApp {
     search_query: String,
     new_note_name: String,
     dirty: bool,
+    dirty_since: Option<Instant>,
     status: String,
     screenshot_mode: bool,
     screenshot_file: Option<String>,
@@ -186,6 +187,7 @@ impl Default for ObsidianApp {
             search_query: String::new(),
             new_note_name: String::new(),
             dirty: false,
+            dirty_since: None,
             status: String::new(),
             screenshot_mode: false,
             screenshot_file: None,
@@ -238,6 +240,32 @@ struct GraphNode {
 impl eframe::App for ObsidianApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_appearance(ctx);
+
+        if ctx.input(|input| input.viewport().close_requested()) {
+            if self.dirty {
+                self.save_note();
+            }
+            if self.dirty {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.dirty_since = Some(Instant::now());
+            }
+        }
+
+        if self.dirty {
+            let now = Instant::now();
+            let since = *self.dirty_since.get_or_insert(now);
+            if now.duration_since(since) >= Duration::from_millis(1500) {
+                self.save_note();
+                if self.dirty {
+                    self.dirty_since = Some(Instant::now());
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        } else {
+            self.dirty_since = None;
+        }
+
         self.poll_ai();
         if self.ai_pending {
             ctx.request_repaint_after(Duration::from_millis(150));
@@ -709,6 +737,11 @@ impl ObsidianApp {
         }
     }
 
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.dirty_since = Some(Instant::now());
+    }
+
     fn save_note(&mut self) {
         if let Some(path) = self.selected_note.clone() {
             match fs::write(&path, &self.note_content) {
@@ -750,7 +783,7 @@ impl ObsidianApp {
             .font(egui::TextStyle::Monospace)
             .show(ui);
         if content != before {
-            self.dirty = true;
+            self.mark_dirty();
         }
 
         let mut focus_editor = false;
@@ -799,7 +832,7 @@ impl ObsidianApp {
                     let (updated, new_cursor) =
                         replace_wiki_query(&content, start, cursor_byte, &name);
                     content = updated;
-                    self.dirty = true;
+                    self.mark_dirty();
                     self.status = format!("Enlace insertado: {}", name);
                     let mut state = output.state.clone();
                     state
@@ -1223,7 +1256,7 @@ impl ObsidianApp {
         }
         self.note_content.insert_str(byte, &insertion);
         self.wiki_cursor = cursor + insertion.chars().count();
-        self.dirty = true;
+        self.mark_dirty();
         self.update_links();
         self.status = format!("Enlace insertado: {}", name);
         self.ai_status = format!("Insertado [[{}]]", name);
@@ -1287,7 +1320,7 @@ impl ObsidianApp {
         }
         self.note_content
             .push_str(&format!("\n\n## Sugerencia IA\n\n{result}\n"));
-        self.dirty = true;
+        self.mark_dirty();
         self.save_note();
         self.ai_status = if self.dirty {
             "No se pudo guardar la sugerencia".to_string()
@@ -1329,6 +1362,12 @@ impl ObsidianApp {
         });
     }
 
+    fn stop_ai(&mut self) {
+        self.ai_rx = None;
+        self.ai_pending = false;
+        self.ai_status = "Consulta detenida".to_string();
+    }
+
     fn show_ai_window(&mut self, ctx: &egui::Context) {
         if !self.ai_visible {
             return;
@@ -1338,6 +1377,7 @@ impl ObsidianApp {
             .open(&mut open)
             .resizable(true)
             .collapsible(true)
+            .vscroll(true)
             .default_width(360.0)
             .default_height(430.0)
             .min_width(280.0)
@@ -1385,32 +1425,40 @@ impl ObsidianApp {
     }
 
     fn show_settings(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Ajustes");
-        ui.separator();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.heading("Ajustes");
+                ui.separator();
 
-        ui.label(egui::RichText::new("Apariencia").strong());
-        ui.label("Tema");
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.theme, ThemeMode::Dark, "Oscuro");
-            ui.selectable_value(&mut self.theme, ThemeMode::Light, "Claro");
-        });
-        ui.add_space(6.0);
-        ui.label("Tamaño de letra");
-        ui.add(egui::Slider::new(&mut self.ui_font_size, 10.0..=22.0).step_by(1.0));
-        ui.label(
-            egui::RichText::new("Este texto cambia al instante para que pruebes el tamaño.")
-                .small(),
-        );
+                ui.label(egui::RichText::new("Apariencia").strong());
+                ui.label("Tema");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.theme, ThemeMode::Dark, "Oscuro");
+                    ui.selectable_value(&mut self.theme, ThemeMode::Light, "Claro");
+                });
+                ui.add_space(6.0);
+                ui.label("Tamaño de letra");
+                ui.add(egui::Slider::new(&mut self.ui_font_size, 10.0..=22.0).step_by(1.0));
+                ui.label(
+                    egui::RichText::new(
+                        "Este texto cambia al instante para que pruebes el tamaño.",
+                    )
+                    .small(),
+                );
 
-        ui.separator();
-        ui.label(egui::RichText::new("Asistente IA").strong());
-        self.show_ai_config(ui);
-        ui.separator();
-        ui.label(
-            egui::RichText::new("Los ajustes de tema y tamaño se guardan al cerrar la app.")
-                .small()
-                .weak(),
-        );
+                ui.separator();
+                ui.label(egui::RichText::new("Asistente IA").strong());
+                self.show_ai_config(ui);
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(
+                        "Los ajustes de tema y tamaño se guardan al cerrar la app.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            });
     }
 
     fn show_ai_panel(&mut self, ui: &mut egui::Ui) {
@@ -1436,6 +1484,9 @@ impl ObsidianApp {
                 .clicked()
             {
                 self.ask_ai(false);
+            }
+            if self.ai_pending && ui.button("Detener").clicked() {
+                self.stop_ai();
             }
         });
 

@@ -69,8 +69,9 @@ La integración de IA requiere una API key y conexión a internet. El botón **P
 - La inserción respeta el cursor, agrega espacios cuando hace falta y actualiza las conexiones al instante.
 - **Guardar como nota** crea una nota nueva con la respuesta.
 - **Añadir a la nota** agrega la respuesta al final de la nota actual bajo `## Sugerencia IA`.
-- Las respuestas se guardan solo cuando tú lo pides; no se escribe nada automáticamente.
+- La IA nunca modifica la nota por sí sola: tú decides insertar enlaces, guardar como nota o añadir a la nota actual.
 - La respuesta llega en streaming cuando el proveedor lo soporta; si no, se acepta una respuesta JSON normal.
+- Botón **Detener** para cancelar una consulta en curso.
 
 ## Fase 3: ajustes y apariencia
 
@@ -79,3 +80,9 @@ La integración de IA requiere una API key y conexión a internet. El botón **P
 - Tamaño de letra ajustable entre 10 y 22 puntos, aplicado al instante.
 - Configuración de IA reutilizable: API key, Llavero, Base URL, modelo y botón **Probar**.
 - El tema y el tamaño de letra se guardan al cerrar la aplicación.
+
+## Autoguardado y cierre
+
+- Los cambios se guardan automáticamente 1,5 segundos después de dejar de editar.
+- Al cerrar la ventana se guarda la nota pendiente; si el guardado falla, el cierre se cancela para no perder texto.
+- **Ajustes** y la ventana de IA tienen desplazamiento propio cuando el contenido no cabe, incluso con letra grande.
