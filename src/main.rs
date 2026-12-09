@@ -68,7 +68,7 @@ fn main() -> eframe::Result<()> {
     }
 
     eframe::run_native(
-        "Obsidian Rebuilt",
+        "Zera",
         native_options,
         Box::new(|cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
@@ -2366,8 +2366,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn ai_smoke_test() {
+    #[ignore = "llamada real a OmniRoute; requiere OMNI_TEST_KEY"]
+    fn omniroute_call_smoke_test() {
         let key = std::env::var("OMNI_TEST_KEY").expect("OMNI_TEST_KEY");
         let answer = notes_core::ai::call_ai(
             "https://omni.palito-77-216-139-36.sslip.io/api/v1",

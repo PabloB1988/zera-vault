@@ -244,8 +244,8 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore]
-    fn ai_stream_smoke_test() {
+    #[ignore = "llamada real a OmniRoute; usa la clave del Llavero"]
+    fn omniroute_stream_smoke_test() {
         let key = keychain_get()
             .expect("keychain")
             .expect("guarda una clave en el Llavero antes de correr esta prueba");

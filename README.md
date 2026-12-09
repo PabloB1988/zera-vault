@@ -1,6 +1,8 @@
-# Notas (Rust)
+# Zera
 
-Aplicación de escritorio para capturar y conectar ideas de prédicas sobre una bóveda de archivos Markdown. Construida con Rust, `eframe` y `egui`, con una interfaz oscura inspirada en Obsidian.
+> **Zera** (hebreo זרע, “semilla”) — tu bóveda de ideas que germinan.
+
+Aplicación de escritorio para capturar y conectar ideas sueltas —prédicas, proyectos, aplicaciones o cualquier ocurrencia— sobre una bóveda local de archivos Markdown. Construida con Rust, `eframe` y `egui`. La interfaz puede ser oscura o clara y no depende de Obsidian.
 
 ## Funciones
 
@@ -35,6 +37,14 @@ Para una captura automática:
 cargo run -- --screenshot /ruta/captura.png
 ```
 
+El nombre visible y el identificador de persistencia son **Zera**. La configuración (bóveda, tema, tamaño de letra, base URL y modelo de IA) se guarda en:
+
+```text
+~/Library/Application Support/Zera/app.ron
+```
+
+La carpeta anterior `Obsidian-Rebuilt/app.ron` se conservó como respaldo de la migración.
+
 ## Verificar
 
 ```bash
@@ -44,6 +54,13 @@ cargo test --all-targets
 ```
 
 La integración de IA requiere una API key y conexión a internet. El botón **Probar** del panel valida la configuración; **Sugerir conexiones** analiza la nota actual y propone vínculos.
+
+Las dos pruebas `omniroute_call_smoke_test` y `omniroute_stream_smoke_test` están marcadas como `ignored`: hacen llamadas reales a OmniRoute, necesitan una clave y consumen cuota. Para ejecutarlas de forma explícita:
+
+```bash
+OMNI_TEST_KEY=... cargo test omniroute_call_smoke_test -- --ignored
+cargo test omniroute_stream_smoke_test -- --ignored
+```
 
 ## Fase 1: captura y organización
 
