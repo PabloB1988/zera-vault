@@ -109,3 +109,12 @@ cargo test omniroute_stream_smoke_test -- --ignored
 - Paleta de comandos con `Cmd/Ctrl+P` (o el botón **⌕ Comandos**): crear nota, diaria, captura rápida, abrir grafo, alternar vista previa, guardar, cambiar de pestaña, abrir/cerrar IA, renombrar, eliminar y abrir bóveda.
 - Al renombrar una nota se actualizan los `[[enlaces]]` en todas las notas de la bóveda, conservando alias y secciones (`[[Nota#Sección|alias]]`).
 - Los enlaces con sección (`[[Nota#Sección]]`) abren la nota y colocan el cursor en ese encabezado.
+
+## Fase 4b: foco y correcciones con IA
+
+- El grafo puede filtrarse por **Todas**, **Vecindario** (nota actual + enlaces salientes + backlinks), etiqueta `#tag` o carpeta. El filtro se aplica al ajustar y al hacer clic en los nodos.
+- Hay un botón flotante **✨ IA** abajo a la derecha para abrir o cerrar el asistente sin buscar en la barra lateral.
+- El botón **🛠 Mejorar nota** pide a la IA un título y etiquetas para la nota actual.
+- Los botones **🏷 Etiquetas** y **✎ Título** permiten pedir solo una de las dos correcciones.
+- Las propuestas aparecen en **Correcciones propuestas**: **Aplicar etiquetas** reemplaza o agrega la línea `tags:`, y **Aplicar titulo** renombra el archivo actualizando los enlaces de toda la bóveda.
+- La IA solo propone: nada se escribe en la nota hasta que confirmes con los botones de aplicación.

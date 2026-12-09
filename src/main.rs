@@ -4,13 +4,13 @@ use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use notes_core::ai::{keychain_delete, keychain_get, keychain_set, stream_ai};
 use notes_core::model::NoteLink;
 use notes_core::vault::{
-    collect_markdown as collect_markdown_core, contains_word, extract_tags, parse_links,
-    parse_wiki_links, rename_wiki_links, replace_wiki_query, sanitize_note_name, timestamp_slug,
-    today_ymd, wiki_query_at,
+    apply_tags, collect_markdown as collect_markdown_core, contains_word, extract_tags,
+    parse_ai_tags, parse_ai_title, parse_links, parse_wiki_links, rename_wiki_links,
+    replace_wiki_query, sanitize_note_name, timestamp_slug, today_ymd, wiki_query_at,
 };
 use regex::Regex;
 use screenshots::Screen;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,25 @@ enum ThemeMode {
     #[default]
     Dark,
     Light,
+}
+
+#[derive(Clone, PartialEq, Default)]
+enum GraphFilter {
+    #[default]
+    All,
+    Neighborhood,
+    Tag(String),
+    Folder(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Default)]
+enum AiAction {
+    #[default]
+    Chat,
+    Suggest,
+    Tags,
+    Title,
+    Polish,
 }
 
 fn main() -> eframe::Result<()> {
@@ -126,6 +145,7 @@ struct ObsidianApp {
     graph_needs_fit: bool,
     graph_dragging: Option<PathBuf>,
     graph_panning: bool,
+    graph_filter: GraphFilter,
     vault_index: HashMap<String, PathBuf>,
     note_links: HashMap<PathBuf, Vec<PathBuf>>,
     note_contents: HashMap<PathBuf, String>,
@@ -163,6 +183,9 @@ struct ObsidianApp {
     ai_question: String,
     ai_result: String,
     ai_suggested_links: Vec<String>,
+    ai_suggested_tags: Vec<String>,
+    ai_suggested_title: Option<String>,
+    ai_action: AiAction,
     ai_status: String,
     ai_pending: bool,
     ai_rx: Option<mpsc::Receiver<Result<AiMessage, String>>>,
@@ -185,6 +208,7 @@ impl Default for ObsidianApp {
             graph_needs_fit: true,
             graph_dragging: None,
             graph_panning: false,
+            graph_filter: GraphFilter::All,
             vault_index: HashMap::new(),
             note_links: HashMap::new(),
             note_contents: HashMap::new(),
@@ -222,6 +246,9 @@ impl Default for ObsidianApp {
             ai_question: String::new(),
             ai_result: String::new(),
             ai_suggested_links: Vec::new(),
+            ai_suggested_tags: Vec::new(),
+            ai_suggested_title: None,
+            ai_action: AiAction::Chat,
             ai_status: String::new(),
             ai_pending: false,
             ai_rx: None,
@@ -472,6 +499,7 @@ impl eframe::App for ObsidianApp {
             }
         });
         self.show_ai_window(ctx);
+        self.show_ai_dock(ctx);
         self.show_quick_capture(ctx);
         self.show_note_dialogs(ctx);
         self.show_command_palette(ctx);
@@ -1139,8 +1167,42 @@ impl ObsidianApp {
                     self.ai_status = "Recibiendo respuesta...".to_string();
                 }
                 Ok(Ok(AiMessage::Done)) => {
-                    self.ai_suggested_links = self.extract_ai_suggestions();
-                    self.ai_status = "Respuesta lista".to_string();
+                    let action = self.ai_action;
+                    self.ai_suggested_links = if action == AiAction::Suggest {
+                        self.extract_ai_suggestions()
+                    } else {
+                        Vec::new()
+                    };
+                    self.ai_suggested_tags = if matches!(action, AiAction::Tags | AiAction::Polish)
+                    {
+                        parse_ai_tags(&self.ai_result)
+                    } else {
+                        Vec::new()
+                    };
+                    self.ai_suggested_title =
+                        if matches!(action, AiAction::Title | AiAction::Polish) {
+                            parse_ai_title(&self.ai_result)
+                        } else {
+                            None
+                        };
+                    self.ai_status = match action {
+                        AiAction::Tags => {
+                            if self.ai_suggested_tags.is_empty() {
+                                "La IA no propuso etiquetas".to_string()
+                            } else {
+                                "Etiquetas propuestas".to_string()
+                            }
+                        }
+                        AiAction::Title => {
+                            if self.ai_suggested_title.is_none() {
+                                "La IA no propuso un título".to_string()
+                            } else {
+                                "Título propuesto".to_string()
+                            }
+                        }
+                        AiAction::Polish => "Propuesta lista".to_string(),
+                        _ => "Respuesta lista".to_string(),
+                    };
                     self.ai_pending = false;
                     finished = true;
                     break;
@@ -1165,7 +1227,7 @@ impl ObsidianApp {
         }
     }
 
-    fn build_ai_prompt(&self, suggest: bool) -> String {
+    fn build_ai_prompt_with(&self, suggest: bool, override_instruction: Option<&str>) -> String {
         let note_name = self
             .selected_note
             .as_ref()
@@ -1253,7 +1315,9 @@ impl ObsidianApp {
             .collect::<Vec<_>>()
             .join("\n- ");
 
-        let instruction = if suggest {
+        let instruction = if let Some(custom) = override_instruction {
+            custom.to_string()
+        } else if suggest {
             "Sugiere entre 3 y 5 conexiones concretas con otras notas de la bóveda. \
              Para cada una usa exactamente el formato [[Nombre exacto de la nota]] y añade una razón breve. \
              Usa solo nombres que existan en la lista de notas. Si ninguna encaja, dilo."
@@ -1394,6 +1458,40 @@ impl ObsidianApp {
     }
 
     fn ask_ai(&mut self, suggest: bool) {
+        let action = if suggest {
+            AiAction::Suggest
+        } else {
+            AiAction::Chat
+        };
+        self.start_ai_request(suggest, action, None);
+    }
+
+    fn ask_ai_action(&mut self, action: AiAction) {
+        if self.selected_note.is_none() {
+            self.ai_status = "Selecciona una nota primero".to_string();
+            return;
+        }
+        let instruction = match action {
+            AiAction::Tags => {
+                "Propón de 3 a 6 etiquetas breves para esta nota. Responde SOLO una línea con este formato exacto: ETIQUETAS: #fe #gracia #oracion. Sin explicaciones."
+            }
+            AiAction::Title => {
+                "Propón un título breve y claro, máximo 60 caracteres. Responde SOLO una línea con este formato exacto: TÍTULO: Nuevo título. Sin comillas ni explicaciones."
+            }
+            AiAction::Polish => {
+                "Revisa esta nota y propón un título mejor y etiquetas útiles. Responde SOLO dos líneas: TÍTULO: ... y ETIQUETAS: #tag1 #tag2 #tag3. Sin explicaciones."
+            }
+            _ => return,
+        };
+        self.start_ai_request(false, action, Some(instruction));
+    }
+
+    fn start_ai_request(
+        &mut self,
+        suggest: bool,
+        action: AiAction,
+        override_instruction: Option<&str>,
+    ) {
         if self.ai_pending {
             return;
         }
@@ -1405,13 +1503,16 @@ impl ObsidianApp {
 
         let base_url = self.ai_base_url.trim().to_string();
         let model = self.ai_model.trim().to_string();
-        let prompt = self.build_ai_prompt(suggest);
+        let prompt = self.build_ai_prompt_with(suggest, override_instruction);
         let (sender, receiver) = mpsc::channel();
 
         self.ai_pending = true;
+        self.ai_action = action;
         self.ai_rx = Some(receiver);
         self.ai_result.clear();
         self.ai_suggested_links.clear();
+        self.ai_suggested_tags.clear();
+        self.ai_suggested_title = None;
         self.ai_status = "Consultando OmniRoute...".to_string();
 
         std::thread::spawn(move || {
@@ -1426,10 +1527,68 @@ impl ObsidianApp {
         });
     }
 
+    fn apply_ai_tags(&mut self) {
+        if self.ai_suggested_tags.is_empty() {
+            self.ai_status = "No hay etiquetas para aplicar".to_string();
+            return;
+        }
+        let Some(path) = self.selected_note.clone() else {
+            self.ai_status = "Selecciona una nota primero".to_string();
+            return;
+        };
+        if self.dirty {
+            self.save_note();
+            if self.dirty {
+                self.ai_status = "No se pudo guardar la nota actual".to_string();
+                return;
+            }
+        }
+        let content = fs::read_to_string(&path).unwrap_or_else(|_| self.note_content.clone());
+        let updated = apply_tags(&content, &self.ai_suggested_tags);
+        match fs::write(&path, &updated) {
+            Ok(()) => {
+                self.note_content = updated;
+                self.refresh_notes();
+                self.load_note(path);
+                self.status = "Etiquetas aplicadas".to_string();
+                self.ai_status = self.status.clone();
+            }
+            Err(err) => self.ai_status = format!("No se pudieron aplicar etiquetas: {err}"),
+        }
+    }
+
+    fn apply_ai_title(&mut self) {
+        let Some(title) = self.ai_suggested_title.clone() else {
+            self.ai_status = "No hay título para aplicar".to_string();
+            return;
+        };
+        let Some(old) = self.selected_note.clone() else {
+            self.ai_status = "Selecciona una nota primero".to_string();
+            return;
+        };
+        self.rename_note(&old, &title);
+        self.ai_status = self.status.clone();
+    }
+
     fn stop_ai(&mut self) {
         self.ai_rx = None;
         self.ai_pending = false;
         self.ai_status = "Consulta detenida".to_string();
+    }
+
+    fn show_ai_dock(&mut self, ctx: &egui::Context) {
+        if self.screenshot_mode {
+            return;
+        }
+        let label = if self.ai_visible { "✕ IA" } else { "✨ IA" };
+        egui::Area::new(egui::Id::new("ai_dock"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, -18.0))
+            .show(ctx, |ui| {
+                let button = egui::Button::new(egui::RichText::new(label).strong());
+                if ui.add(button).clicked() {
+                    self.ai_visible = !self.ai_visible;
+                }
+            });
     }
 
     fn show_ai_window(&mut self, ctx: &egui::Context) {
@@ -1553,6 +1712,26 @@ impl ObsidianApp {
                 self.stop_ai();
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!self.ai_pending, egui::Button::new("🛠 Mejorar nota"))
+                .clicked()
+            {
+                self.ask_ai_action(AiAction::Polish);
+            }
+            if ui
+                .add_enabled(!self.ai_pending, egui::Button::new("🏷 Etiquetas"))
+                .clicked()
+            {
+                self.ask_ai_action(AiAction::Tags);
+            }
+            if ui
+                .add_enabled(!self.ai_pending, egui::Button::new("✎ Título"))
+                .clicked()
+            {
+                self.ask_ai_action(AiAction::Title);
+            }
+        });
 
         if !self.ai_status.is_empty() {
             let color = if self.ai_pending {
@@ -1568,9 +1747,13 @@ impl ObsidianApp {
         ui.separator();
         let result = self.ai_result.clone();
         let suggestions = self.ai_suggested_links.clone();
+        let suggested_tags = self.ai_suggested_tags.clone();
+        let suggested_title = self.ai_suggested_title.clone();
         let mut save_note_clicked = false;
         let mut append_clicked = false;
         let mut insert_choice: Option<String> = None;
+        let mut apply_tags_clicked = false;
+        let mut apply_title_clicked = false;
 
         egui::ScrollArea::vertical()
             .max_height(280.0)
@@ -1619,6 +1802,38 @@ impl ObsidianApp {
                         });
                     });
                 }
+
+                if !suggested_tags.is_empty() || suggested_title.is_some() {
+                    ui.add_space(8.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("Correcciones propuestas")
+                                .small()
+                                .strong(),
+                        );
+                        if let Some(title) = &suggested_title {
+                            ui.label(format!("Título: {title}"));
+                        }
+                        if !suggested_tags.is_empty() {
+                            ui.label(format!(
+                                "Etiquetas: {}",
+                                suggested_tags
+                                    .iter()
+                                    .map(|tag| format!("#{tag}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            ));
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if !suggested_tags.is_empty() && ui.button("Aplicar etiquetas").clicked() {
+                                apply_tags_clicked = true;
+                            }
+                            if suggested_title.is_some() && ui.button("Aplicar título").clicked() {
+                                apply_title_clicked = true;
+                            }
+                        });
+                    });
+                }
             });
 
         if save_note_clicked {
@@ -1629,6 +1844,12 @@ impl ObsidianApp {
         }
         if let Some(name) = insert_choice {
             self.insert_wiki_link(&name);
+        }
+        if apply_tags_clicked {
+            self.apply_ai_tags();
+        }
+        if apply_title_clicked {
+            self.apply_ai_title();
         }
     }
 
@@ -2236,6 +2457,52 @@ impl ObsidianApp {
         }
     }
 
+    fn note_folder(&self, path: &Path) -> String {
+        let root = self.notes_dir.as_deref().unwrap_or(Path::new(""));
+        path.strip_prefix(root)
+            .unwrap_or(path)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| parent.display().to_string())
+            .unwrap_or_default()
+    }
+
+    fn graph_filtered_paths(&self) -> Option<HashSet<PathBuf>> {
+        match &self.graph_filter {
+            GraphFilter::All => None,
+            GraphFilter::Neighborhood => {
+                let Some(selected) = self.selected_note.clone() else {
+                    return Some(HashSet::new());
+                };
+                let mut paths = HashSet::new();
+                paths.insert(selected.clone());
+                if let Some(links) = self.note_links.get(&selected) {
+                    paths.extend(links.iter().cloned());
+                }
+                for (from, targets) in &self.note_links {
+                    if targets.contains(&selected) {
+                        paths.insert(from.clone());
+                    }
+                }
+                Some(paths)
+            }
+            GraphFilter::Tag(tag) => Some(
+                self.note_tags
+                    .iter()
+                    .filter(|(_, tags)| tags.contains(tag))
+                    .map(|(path, _)| path.clone())
+                    .collect(),
+            ),
+            GraphFilter::Folder(folder) => Some(
+                self.notes
+                    .iter()
+                    .filter(|path| &self.note_folder(path) == folder)
+                    .cloned()
+                    .collect(),
+            ),
+        }
+    }
+
     fn show_graph(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui.button("<- Editor").clicked() {
@@ -2257,9 +2524,70 @@ impl ObsidianApp {
         });
         ui.separator();
 
-        if self.graph_nodes.is_empty() {
+        let mut tags: Vec<String> = self.note_tags.values().flatten().cloned().collect();
+        tags.sort();
+        tags.dedup();
+        let mut folders: Vec<String> = self
+            .notes
+            .iter()
+            .map(|path| self.note_folder(path))
+            .collect();
+        folders.sort();
+        folders.dedup();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Filtro:").small().weak());
+            if ui
+                .selectable_label(self.graph_filter == GraphFilter::All, "Todas")
+                .clicked()
+            {
+                self.graph_filter = GraphFilter::All;
+                self.graph_needs_fit = true;
+            }
+            if ui
+                .selectable_label(self.graph_filter == GraphFilter::Neighborhood, "Vecindario")
+                .clicked()
+            {
+                self.graph_filter = GraphFilter::Neighborhood;
+                self.graph_needs_fit = true;
+            }
+            for tag in tags.iter().take(12) {
+                let filter = GraphFilter::Tag(tag.clone());
+                if ui
+                    .selectable_label(self.graph_filter == filter, format!("#{tag}"))
+                    .clicked()
+                {
+                    self.graph_filter = filter;
+                    self.graph_needs_fit = true;
+                }
+            }
+            for folder in folders.iter().take(8) {
+                let title = if folder.is_empty() {
+                    "Raíz".to_string()
+                } else {
+                    folder.clone()
+                };
+                let filter = GraphFilter::Folder(folder.clone());
+                if ui
+                    .selectable_label(self.graph_filter == filter, title)
+                    .clicked()
+                {
+                    self.graph_filter = filter;
+                    self.graph_needs_fit = true;
+                }
+            }
+        });
+        ui.separator();
+
+        let allowed = self.graph_filtered_paths();
+        let visible = |path: &PathBuf| allowed.as_ref().is_none_or(|set| set.contains(path));
+        if self.graph_nodes.iter().all(|node| !visible(&node.path)) {
             ui.centered_and_justified(|ui| {
-                ui.label("Abre una bóveda con notas `.md` para ver el grafo.");
+                if self.graph_nodes.is_empty() {
+                    ui.label("Abre una bóveda con notas `.md` para ver el grafo.");
+                } else {
+                    ui.label("No hay notas que coincidan con este filtro.");
+                }
             });
             return;
         }
@@ -2296,7 +2624,7 @@ impl ObsidianApp {
         if self.graph_needs_fit {
             let mut min = egui::vec2(f32::INFINITY, f32::INFINITY);
             let mut max = egui::vec2(f32::NEG_INFINITY, f32::NEG_INFINITY);
-            for node in &self.graph_nodes {
+            for node in self.graph_nodes.iter().filter(|node| visible(&node.path)) {
                 min.x = min.x.min(node.pos.x);
                 min.y = min.y.min(node.pos.y);
                 max.x = max.x.max(node.pos.x);
@@ -2327,7 +2655,7 @@ impl ObsidianApp {
                 .or_else(|| response.hover_pos())
                 .unwrap_or(center);
             let mut hit = None;
-            for node in &self.graph_nodes {
+            for node in self.graph_nodes.iter().filter(|node| visible(&node.path)) {
                 let pos = center + self.graph_offset + node.pos.to_vec2() * self.graph_zoom;
                 let radius = (16.0 * self.graph_zoom).clamp(10.0, 22.0) + 4.0;
                 if (start - pos).length() <= radius {
@@ -2358,6 +2686,7 @@ impl ObsidianApp {
         let positions: HashMap<PathBuf, egui::Pos2> = self
             .graph_nodes
             .iter()
+            .filter(|node| visible(&node.path))
             .map(|node| {
                 (
                     node.path.clone(),
@@ -2367,9 +2696,9 @@ impl ObsidianApp {
             .collect();
 
         let selected = self.selected_note.as_ref();
-        for node in &self.graph_nodes {
+        for node in self.graph_nodes.iter().filter(|node| visible(&node.path)) {
             for target_path in &node.links {
-                if node.path >= *target_path {
+                if !visible(target_path) || node.path >= *target_path {
                     continue;
                 }
                 if let (Some(from), Some(to)) =
@@ -2401,7 +2730,7 @@ impl ObsidianApp {
                 .interact_pointer_pos()
                 .or_else(|| response.hover_pos())
         {
-            for node in &self.graph_nodes {
+            for node in self.graph_nodes.iter().filter(|node| visible(&node.path)) {
                 let pos = positions.get(&node.path).copied().unwrap_or(center);
                 let radius = (16.0 * self.graph_zoom).clamp(10.0, 22.0) + 4.0;
                 if (pointer - pos).length() <= radius {
@@ -2411,7 +2740,7 @@ impl ObsidianApp {
             }
         }
 
-        for node in &self.graph_nodes {
+        for node in self.graph_nodes.iter().filter(|node| visible(&node.path)) {
             let pos = positions.get(&node.path).copied().unwrap_or(center);
             let radius = (16.0 * self.graph_zoom).clamp(10.0, 22.0);
             let hovered = response

@@ -242,20 +242,131 @@ pub fn collect_markdown(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Extrae etiquetas tipo `#tag` del contenido de una nota.
+fn normalize_tag(raw: &str) -> Option<String> {
+    let tag = raw
+        .trim()
+        .trim_start_matches('#')
+        .trim_matches(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+        .to_lowercase();
+    (!tag.is_empty()).then_some(tag)
+}
+
+/// Extrae etiquetas tipo `#tag` o de una línea `tags:` / `etiquetas:`.
 pub fn extract_tags(content: &str) -> Vec<String> {
     let mut tags = Vec::new();
-    for word in content.split_whitespace() {
-        if let Some(raw) = word.strip_prefix('#') {
-            let tag = raw.trim_matches(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'));
-            if !tag.is_empty() {
-                tags.push(tag.to_lowercase());
+    for line in content.lines() {
+        let lower = line.trim().to_lowercase();
+        if lower.starts_with("tags:") || lower.starts_with("etiquetas:") {
+            let rest = line
+                .trim()
+                .split_once(':')
+                .map(|(_, value)| value)
+                .unwrap_or("");
+            for token in rest.split(|c: char| c == ',' || c.is_whitespace()) {
+                if let Some(tag) = normalize_tag(token) {
+                    tags.push(tag);
+                }
             }
+        }
+    }
+    for word in content.split_whitespace() {
+        if let Some(raw) = word.strip_prefix('#')
+            && let Some(tag) = normalize_tag(raw)
+        {
+            tags.push(tag);
         }
     }
     tags.sort();
     tags.dedup();
     tags
+}
+
+/// Reemplaza (o agrega) la línea de etiquetas de una nota.
+pub fn apply_tags(content: &str, tags: &[String]) -> String {
+    let cleaned: Vec<String> = tags.iter().filter_map(|tag| normalize_tag(tag)).collect();
+    let mut lines: Vec<String> = content
+        .lines()
+        .filter(|line| {
+            let lower = line.trim().to_lowercase();
+            !(lower.starts_with("tags:") || lower.starts_with("etiquetas:"))
+        })
+        .map(str::to_string)
+        .collect();
+    if !cleaned.is_empty() {
+        let line = format!(
+            "tags: {}",
+            cleaned
+                .iter()
+                .map(|tag| format!("#{tag}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let at = if lines
+            .first()
+            .is_some_and(|line| line.trim_start().starts_with('#'))
+        {
+            1
+        } else {
+            0
+        };
+        lines.insert(at, line);
+    }
+    let mut result = lines.join("\n");
+    if content.ends_with('\n') {
+        result.push('\n');
+    }
+    result
+}
+
+/// Parsea etiquetas sugeridas por IA desde una línea `ETIQUETAS:`.
+pub fn parse_ai_tags(text: &str) -> Vec<String> {
+    for line in text.lines() {
+        let lower = line.trim().to_lowercase();
+        if lower.starts_with("etiquetas:") || lower.starts_with("tags:") {
+            let rest = line
+                .trim()
+                .split_once(':')
+                .map(|(_, value)| value)
+                .unwrap_or("");
+            let tags: Vec<String> = rest
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter_map(normalize_tag)
+                .take(8)
+                .collect();
+            if !tags.is_empty() {
+                return tags;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Parsea un título sugerido por IA desde una línea `TÍTULO:`.
+pub fn parse_ai_title(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let lower = line.trim().to_lowercase();
+        if lower.starts_with("título:")
+            || lower.starts_with("titulo:")
+            || lower.starts_with("title:")
+        {
+            let rest = line
+                .trim()
+                .split_once(':')
+                .map(|(_, value)| value)
+                .unwrap_or("");
+            let title: String = rest
+                .trim()
+                .trim_matches(|c: char| c == '#' || c == '"' || c == '\'' || c == '`')
+                .trim()
+                .chars()
+                .take(80)
+                .collect();
+            if !title.is_empty() {
+                return Some(title);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -287,6 +398,45 @@ mod tests {
     fn extract_tags_ignores_headings_and_deduplicates() {
         let tags = extract_tags("# Título\n\n#Fe y #oracion, otra vez #fe.\n");
         assert_eq!(tags, vec!["fe".to_string(), "oracion".to_string()]);
+    }
+
+    #[test]
+    fn extract_tags_reads_tags_line() {
+        let tags = extract_tags("# Predica\ntags: #fe, #Gracia #oracion\n");
+        assert_eq!(
+            tags,
+            vec![
+                "fe".to_string(),
+                "gracia".to_string(),
+                "oracion".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_tags_replaces_existing_tags_line() {
+        let content = "# Predica\n\ntags: #viejo\n\nCuerpo #fe\n";
+        let updated = apply_tags(content, &["gracia".to_string(), "oracion".to_string()]);
+        assert!(updated.starts_with("# Predica\ntags: #gracia #oracion\n"));
+        assert!(updated.contains("Cuerpo #fe"));
+        assert!(!updated.contains("#viejo"));
+    }
+
+    #[test]
+    fn parse_ai_tags_and_title() {
+        let text = "TÍTULO: La gracia que sostiene\nETIQUETAS: #Fe, #gracia #oración\n";
+        assert_eq!(
+            parse_ai_title(text).as_deref(),
+            Some("La gracia que sostiene")
+        );
+        assert_eq!(
+            parse_ai_tags(text),
+            vec![
+                "fe".to_string(),
+                "gracia".to_string(),
+                "oración".to_string()
+            ]
+        );
     }
 
     #[test]
