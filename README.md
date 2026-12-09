@@ -103,3 +103,9 @@ cargo test omniroute_stream_smoke_test -- --ignored
 - Los cambios se guardan automáticamente 1,5 segundos después de dejar de editar.
 - Al cerrar la ventana se guarda la nota pendiente; si el guardado falla, el cierre se cancela para no perder texto.
 - **Ajustes** y la ventana de IA tienen desplazamiento propio cuando el contenido no cabe, incluso con letra grande.
+
+## Fase 4: agilidad
+
+- Paleta de comandos con `Cmd/Ctrl+P` (o el botón **⌕ Comandos**): crear nota, diaria, captura rápida, abrir grafo, alternar vista previa, guardar, cambiar de pestaña, abrir/cerrar IA, renombrar, eliminar y abrir bóveda.
+- Al renombrar una nota se actualizan los `[[enlaces]]` en todas las notas de la bóveda, conservando alias y secciones (`[[Nota#Sección|alias]]`).
+- Los enlaces con sección (`[[Nota#Sección]]`) abren la nota y colocan el cursor en ese encabezado.

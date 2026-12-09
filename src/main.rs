@@ -5,8 +5,8 @@ use notes_core::ai::{keychain_delete, keychain_get, keychain_set, stream_ai};
 use notes_core::model::NoteLink;
 use notes_core::vault::{
     collect_markdown as collect_markdown_core, contains_word, extract_tags, parse_links,
-    parse_wiki_links, replace_wiki_query, sanitize_note_name, timestamp_slug, today_ymd,
-    wiki_query_at,
+    parse_wiki_links, rename_wiki_links, replace_wiki_query, sanitize_note_name, timestamp_slug,
+    today_ymd, wiki_query_at,
 };
 use regex::Regex;
 use screenshots::Screen;
@@ -150,6 +150,10 @@ struct ObsidianApp {
     quick_capture_focus: bool,
     quick_capture_text: String,
     wiki_cursor: usize,
+    pending_cursor: Option<usize>,
+    command_palette_open: bool,
+    command_query: String,
+    command_focus: bool,
     tag_filter: Option<String>,
     note_tags: HashMap<PathBuf, Vec<String>>,
     ai_visible: bool,
@@ -205,6 +209,10 @@ impl Default for ObsidianApp {
             quick_capture_focus: false,
             quick_capture_text: String::new(),
             wiki_cursor: 0,
+            pending_cursor: None,
+            command_palette_open: false,
+            command_query: String::new(),
+            command_focus: false,
             tag_filter: None,
             note_tags: HashMap::new(),
             ai_visible: false,
@@ -279,6 +287,12 @@ impl eframe::App for ObsidianApp {
         if ctx.input_mut(|i| i.consume_shortcut(&capture_shortcut)) {
             self.quick_capture_open = true;
             self.quick_capture_focus = true;
+        }
+        let command_shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::P);
+        if ctx.input_mut(|i| i.consume_shortcut(&command_shortcut)) {
+            self.command_palette_open = true;
+            self.command_query.clear();
+            self.command_focus = true;
         }
 
         if self.screenshot_mode {
@@ -377,6 +391,11 @@ impl eframe::App for ObsidianApp {
                     self.show_graph_view = true;
                     self.graph_needs_fit = true;
                 }
+                if ui.button("⌕ Comandos").clicked() {
+                    self.command_palette_open = true;
+                    self.command_query.clear();
+                    self.command_focus = true;
+                }
                 let ai_label = if self.ai_visible {
                     "✨ Cerrar asistente"
                 } else {
@@ -455,6 +474,7 @@ impl eframe::App for ObsidianApp {
         self.show_ai_window(ctx);
         self.show_quick_capture(ctx);
         self.show_note_dialogs(ctx);
+        self.show_command_palette(ctx);
     }
 
     fn save(&mut self, storage: &mut dyn Storage) {
@@ -737,6 +757,41 @@ impl ObsidianApp {
         }
     }
 
+    fn open_wiki_target(&mut self, target_name: &str, section: Option<&str>) {
+        match self.vault_index.get(target_name).cloned() {
+            Some(path) => self.open_path_with_section(path, section),
+            None => self.status = format!("No existe la nota «{}»", target_name),
+        }
+    }
+
+    fn open_path_with_section(&mut self, path: PathBuf, section: Option<&str>) {
+        self.load_note(path);
+        if let Some(section) = section.filter(|value| !value.is_empty())
+            && !self.jump_to_section(section)
+        {
+            self.status = format!("No se encontró la sección «{}»", section);
+        }
+    }
+
+    fn jump_to_section(&mut self, section: &str) -> bool {
+        let wanted = section.trim().trim_start_matches('#').trim().to_lowercase();
+        let mut char_offset = 0usize;
+        for line in self.note_content.clone().split_inclusive('\n') {
+            let heading = line.trim().trim_start_matches('#').trim();
+            if line.trim().starts_with('#')
+                && !heading.is_empty()
+                && heading.to_lowercase() == wanted
+            {
+                self.preview_mode = false;
+                self.pending_cursor = Some(char_offset);
+                self.wiki_cursor = char_offset;
+                return true;
+            }
+            char_offset += line.chars().count();
+        }
+        false
+    }
+
     fn mark_dirty(&mut self) {
         self.dirty = true;
         self.dirty_since = Some(Instant::now());
@@ -770,6 +825,7 @@ impl ObsidianApp {
                 target: self.vault_index.get(&link.target_name).cloned(),
                 target_name: link.target_name,
                 label: link.label,
+                section: link.section,
             })
             .collect();
         self.outgoing = outgoing;
@@ -793,6 +849,17 @@ impl ObsidianApp {
             .unwrap_or(self.wiki_cursor);
         if output.response.has_focus() {
             self.wiki_cursor = cursor_index;
+        }
+        if let Some(index) = self.pending_cursor.take() {
+            let mut state = output.state.clone();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(index),
+                )));
+            state.store(ui.ctx(), output.response.id);
+            output.response.request_focus();
+            self.wiki_cursor = index;
         }
         if let Some((start, query)) = wiki_query_at(&content, cursor_index) {
             let query_lower = query.to_lowercase();
@@ -932,7 +999,7 @@ impl ObsidianApp {
         );
     }
 
-    fn build_preview_markdown(&self) -> (String, Vec<(String, String)>) {
+    fn build_preview_markdown(&self) -> (String, Vec<(String, String, Option<String>)>) {
         let mut output = String::new();
         let mut links = Vec::new();
         let mut in_fence = false;
@@ -956,12 +1023,14 @@ impl ObsidianApp {
                     Some((target, alias)) => (target, Some(alias)),
                     None => (raw, None),
                 };
-                let target_name = before_pipe
-                    .split('#')
-                    .next()
-                    .unwrap_or(before_pipe)
-                    .trim()
-                    .to_string();
+                let (target, section) = match before_pipe.split_once('#') {
+                    Some((target, section)) => (
+                        target,
+                        Some(section.trim().to_string()).filter(|value| !value.is_empty()),
+                    ),
+                    None => (before_pipe, None),
+                };
+                let target_name = target.trim().to_string();
 
                 output.push_str(&line[last..full.start()]);
                 if target_name.is_empty() {
@@ -974,7 +1043,7 @@ impl ObsidianApp {
                         .to_string();
                     let key = format!("wiki:{}", links.len());
                     output.push_str(&format!("[{}]({})", label, key));
-                    links.push((key, target_name));
+                    links.push((key, target_name, section));
                 }
                 last = full.end();
             }
@@ -986,7 +1055,7 @@ impl ObsidianApp {
 
     fn show_preview(&mut self, ui: &mut egui::Ui) {
         let (markdown, links) = self.build_preview_markdown();
-        for (key, _) in &links {
+        for (key, _, _) in &links {
             self.commonmark_cache.add_link_hook(key.clone());
         }
 
@@ -994,16 +1063,11 @@ impl ObsidianApp {
 
         let clicked = links
             .iter()
-            .find(|(key, _)| self.commonmark_cache.get_link_hook(key) == Some(true))
-            .map(|(_, target)| target.clone());
+            .find(|(key, _, _)| self.commonmark_cache.get_link_hook(key) == Some(true))
+            .map(|(_, target, section)| (target.clone(), section.clone()));
 
-        if let Some(target_name) = clicked {
-            match self.vault_index.get(&target_name).cloned() {
-                Some(path) => self.load_note(path),
-                None => {
-                    self.status = format!("No existe la nota «{}»", target_name);
-                }
-            }
+        if let Some((target_name, section)) = clicked {
+            self.open_wiki_target(&target_name, section.as_deref());
         }
     }
 
@@ -1614,13 +1678,38 @@ impl ObsidianApp {
             return;
         }
         let was_selected = self.selected_note.as_deref() == Some(old);
+        let old_stem = old
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("")
+            .to_string();
+        let new_stem = new_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("")
+            .to_string();
         match fs::rename(old, &new_path) {
             Ok(()) => {
+                self.refresh_notes();
+                let mut updated_links = 0usize;
+                for path in self.notes.clone() {
+                    if let Ok(content) = fs::read_to_string(&path) {
+                        let (updated, count) =
+                            rename_wiki_links(&self.link_regex, &content, &old_stem, &new_stem);
+                        if count > 0 && fs::write(&path, updated).is_ok() {
+                            updated_links += count;
+                        }
+                    }
+                }
                 self.refresh_notes();
                 if was_selected {
                     self.load_note(new_path);
                 }
-                self.status = "Nota renombrada".to_string();
+                self.status = if updated_links > 0 {
+                    format!("Nota renombrada; {updated_links} enlaces actualizados")
+                } else {
+                    "Nota renombrada".to_string()
+                };
             }
             Err(e) => self.status = format!("No se pudo renombrar: {e}"),
         }
@@ -1693,6 +1782,108 @@ impl ObsidianApp {
                 self.status = "Captura guardada".to_string();
             }
             Err(e) => self.status = format!("No se pudo guardar la captura: {e}"),
+        }
+    }
+
+    fn show_command_palette(&mut self, ctx: &egui::Context) {
+        if !self.command_palette_open {
+            return;
+        }
+        let mut open = true;
+        let mut action: Option<String> = None;
+        egui::Window::new("Paleta de comandos")
+            .open(&mut open)
+            .resizable(false)
+            .default_width(440.0)
+            .default_height(420.0)
+            .show(ctx, |ui| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.command_query)
+                        .hint_text("Buscar comando..."),
+                );
+                if self.command_focus {
+                    response.request_focus();
+                    self.command_focus = false;
+                }
+                ui.separator();
+                let query = self.command_query.trim().to_lowercase();
+                let commands = [
+                    ("Nueva nota", "new_note"),
+                    ("Nota diaria", "daily"),
+                    ("Captura rápida", "capture"),
+                    ("Abrir grafo", "graph"),
+                    ("Vista previa", "preview"),
+                    ("Guardar nota", "save"),
+                    ("Archivos", "files"),
+                    ("Conexiones", "connections"),
+                    ("Ajustes", "settings"),
+                    ("Asistente IA", "ai"),
+                    ("Renombrar nota", "rename"),
+                    ("Eliminar nota", "delete"),
+                    ("Abrir bóveda", "vault"),
+                ];
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        for (label, id) in commands {
+                            if !query.is_empty() && !label.to_lowercase().contains(&query) {
+                                continue;
+                            }
+                            if ui.button(label).clicked() {
+                                action = Some(id.to_string());
+                            }
+                        }
+                    });
+            });
+        if !open {
+            self.command_palette_open = false;
+        }
+        let Some(action) = action else {
+            return;
+        };
+        self.command_palette_open = false;
+        match action.as_str() {
+            "new_note" => self.create_note(None),
+            "daily" => self.create_daily_note(),
+            "capture" => {
+                self.quick_capture_open = true;
+                self.quick_capture_focus = true;
+            }
+            "graph" => {
+                self.show_graph_view = true;
+                self.graph_needs_fit = true;
+            }
+            "preview" => self.preview_mode = !self.preview_mode,
+            "save" => self.save_note(),
+            "files" => self.panel_mode = PanelMode::Explorer,
+            "connections" => self.panel_mode = PanelMode::Connections,
+            "settings" => self.panel_mode = PanelMode::Settings,
+            "ai" => self.ai_visible = true,
+            "rename" => {
+                if let Some(path) = self.selected_note.clone() {
+                    self.rename_name = path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    self.rename_target = Some(path);
+                } else {
+                    self.status = "Selecciona una nota para renombrar".to_string();
+                }
+            }
+            "delete" => {
+                self.delete_target = self.selected_note.clone();
+                if self.delete_target.is_none() {
+                    self.status = "Selecciona una nota para eliminar".to_string();
+                }
+            }
+            "vault" => {
+                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                    self.notes_dir = Some(path);
+                    self.refresh_notes();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1998,6 +2189,7 @@ impl ObsidianApp {
                             target_name: name,
                             label: String::new(),
                             target: Some(backlink),
+                            section: None,
                         });
                     }
                 }
@@ -2024,6 +2216,7 @@ impl ObsidianApp {
                             target_name: name,
                             label: String::new(),
                             target: Some(path.clone()),
+                            section: None,
                         });
                     }
                     if !excerpt.is_empty() {
@@ -2035,7 +2228,7 @@ impl ObsidianApp {
 
         if let Some(link) = action {
             match link.target {
-                Some(path) => self.load_note(path),
+                Some(path) => self.open_path_with_section(path, link.section.as_deref()),
                 None => {
                     self.status = format!("No existe la nota «{}»", link.target_name);
                 }
@@ -2536,5 +2729,47 @@ mod tests {
         let content = fs::read_to_string(&renamed).unwrap();
         assert!(content.contains("Cambio sin guardar"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_updates_wiki_links_in_other_notes() {
+        let dir = std::env::temp_dir().join(format!(
+            "zera-rename-links-{}-{}",
+            std::process::id(),
+            notes_core::vault::now_seconds()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Vieja.md"), "# Vieja\n").unwrap();
+        fs::write(
+            dir.join("Origen.md"),
+            "Ver [[Vieja]], [[Vieja#punto]] y [[Vieja|alias]].\n",
+        )
+        .unwrap();
+
+        let mut app = ObsidianApp {
+            notes_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        app.refresh_notes();
+        app.rename_note(&dir.join("Vieja.md"), "Nueva");
+
+        let updated = fs::read_to_string(dir.join("Origen.md")).unwrap();
+        assert_eq!(
+            updated,
+            "Ver [[Nueva]], [[Nueva#punto]] y [[Nueva|alias]].\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jump_to_section_moves_cursor_to_heading() {
+        let mut app = ObsidianApp {
+            note_content: "# Titulo\n\nTexto.\n\n## Punto\n\nContenido.\n".to_string(),
+            ..Default::default()
+        };
+        assert!(app.jump_to_section("punto"));
+        assert_eq!(app.pending_cursor, Some(18));
+        assert!(!app.preview_mode);
     }
 }

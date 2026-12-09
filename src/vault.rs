@@ -9,16 +9,15 @@ pub fn parse_wiki_links(regex: &Regex, content: &str) -> Vec<WikiLink> {
         .captures_iter(content)
         .filter_map(|cap| cap.get(1).map(|m| m.as_str()))
         .filter_map(|raw| {
-            let (before_pipe, alias) = match raw.split_once('|') {
+            let (target_part, alias) = match raw.split_once('|') {
                 Some((target, alias)) => (target, Some(alias)),
                 None => (raw, None),
             };
-            let target_name = before_pipe
-                .split('#')
-                .next()
-                .unwrap_or(before_pipe)
-                .trim()
-                .to_string();
+            let (target, section) = match target_part.split_once('#') {
+                Some((target, section)) => (target, Some(section.trim())),
+                None => (target_part, None),
+            };
+            let target_name = target.trim().to_string();
             if target_name.is_empty() {
                 return None;
             }
@@ -28,9 +27,58 @@ pub fn parse_wiki_links(regex: &Regex, content: &str) -> Vec<WikiLink> {
                 .unwrap_or(raw)
                 .trim()
                 .to_string();
-            Some(WikiLink { target_name, label })
+            let section = section
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            Some(WikiLink {
+                target_name,
+                label,
+                section,
+            })
         })
         .collect()
+}
+
+/// Reemplaza los enlaces `[[viejo]]` por `[[nuevo]]`, conservando alias y sección.
+pub fn rename_wiki_links(
+    regex: &Regex,
+    content: &str,
+    old_target: &str,
+    new_target: &str,
+) -> (String, usize) {
+    let mut changed = 0usize;
+    let updated = regex.replace_all(content, |caps: &regex::Captures| {
+        let original = caps
+            .get(0)
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_default();
+        let Some(raw) = caps.get(1) else {
+            return original;
+        };
+        let (target_part, alias) = match raw.as_str().split_once('|') {
+            Some((target, alias)) => (target, Some(alias)),
+            None => (raw.as_str(), None),
+        };
+        let (target, section) = match target_part.split_once('#') {
+            Some((target, section)) => (target, Some(section.trim())),
+            None => (target_part, None),
+        };
+        if target.trim() != old_target {
+            return original;
+        }
+        changed += 1;
+        let mut result = new_target.to_string();
+        if let Some(section) = section.filter(|value| !value.is_empty()) {
+            result.push('#');
+            result.push_str(section);
+        }
+        if let Some(alias) = alias {
+            result.push('|');
+            result.push_str(alias);
+        }
+        format!("[[{}]]", result)
+    });
+    (updated.into_owned(), changed)
 }
 
 pub fn parse_links(regex: &Regex, content: &str) -> Vec<String> {
@@ -239,5 +287,26 @@ mod tests {
     fn extract_tags_ignores_headings_and_deduplicates() {
         let tags = extract_tags("# Título\n\n#Fe y #oracion, otra vez #fe.\n");
         assert_eq!(tags, vec!["fe".to_string(), "oracion".to_string()]);
+    }
+
+    #[test]
+    fn rename_wiki_links_preserves_alias_and_section() {
+        let regex = Regex::new(r"\[\[([^\]]+)\]\]").unwrap();
+        let content = "Ver [[Fe]], [[Fe#punto]] y [[Fe|regalo]]; no [[Gracia]].";
+        let (updated, count) = rename_wiki_links(&regex, content, "Fe", "Fe2");
+        assert_eq!(count, 3);
+        assert_eq!(
+            updated,
+            "Ver [[Fe2]], [[Fe2#punto]] y [[Fe2|regalo]]; no [[Gracia]]."
+        );
+    }
+
+    #[test]
+    fn parse_wiki_links_keeps_section() {
+        let regex = Regex::new(r"\[\[([^\]]+)\]\]").unwrap();
+        let links = parse_wiki_links(&regex, "[[Fe#punto|regalo]]");
+        assert_eq!(links[0].target_name, "Fe");
+        assert_eq!(links[0].section.as_deref(), Some("punto"));
+        assert_eq!(links[0].label, "regalo");
     }
 }
