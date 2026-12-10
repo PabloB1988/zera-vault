@@ -4,9 +4,12 @@
 use axum::{
     Json, Router,
     extract::{Path, Request, State},
-    http::{StatusCode, header::AUTHORIZATION},
+    http::{
+        StatusCode,
+        header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE},
+    },
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use notes_core::git::{self, GitCommit};
@@ -26,6 +29,9 @@ use std::{
 struct AppState {
     vault: Arc<PathBuf>,
     token: Arc<String>,
+    ai_key: Arc<String>,
+    ai_base: Arc<String>,
+    ai_model: Arc<String>,
 }
 
 #[derive(Debug)]
@@ -77,6 +83,18 @@ struct SearchPayload {
 #[derive(Deserialize)]
 struct CommitPayload {
     message: String,
+}
+
+#[derive(Deserialize)]
+struct AiPayload {
+    prompt: String,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Serialize)]
+struct AiResponse {
+    text: String,
 }
 
 fn safe_path(root: &StdPath, relative: &str) -> ApiResult<PathBuf> {
@@ -199,6 +217,40 @@ fn unique_relative(root: &StdPath, stem: &str) -> ApiResult<String> {
         StatusCode::CONFLICT,
         "No se encontró un nombre disponible",
     ))
+}
+
+const INDEX_HTML: &str = include_str!("web/index.html");
+const APP_JS: &str = include_str!("web/app.js");
+const STYLE_CSS: &str = include_str!("web/style.css");
+const MANIFEST: &str = include_str!("web/manifest.webmanifest");
+const SW_JS: &str = include_str!("web/sw.js");
+
+async fn index() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+fn asset(body: &'static str, content_type: &'static str) -> Response {
+    (
+        [(CONTENT_TYPE, content_type), (CACHE_CONTROL, "no-cache")],
+        body,
+    )
+        .into_response()
+}
+
+async fn app_js() -> Response {
+    asset(APP_JS, "text/javascript; charset=utf-8")
+}
+
+async fn style_css() -> Response {
+    asset(STYLE_CSS, "text/css; charset=utf-8")
+}
+
+async fn manifest() -> Response {
+    asset(MANIFEST, "application/manifest+json")
+}
+
+async fn sw_js() -> Response {
+    asset(SW_JS, "text/javascript; charset=utf-8")
 }
 
 async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -324,6 +376,34 @@ async fn git_commit(
     Ok(Json(serde_json::json!({ "hash": hash })))
 }
 
+async fn ai_proxy(
+    State(state): State<AppState>,
+    Json(payload): Json<AiPayload>,
+) -> ApiResult<Json<AiResponse>> {
+    let prompt = payload.prompt.trim().to_string();
+    if prompt.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "Falta la pregunta"));
+    }
+    if state.ai_key.is_empty() {
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Falta la clave de OmniRoute en el servidor",
+        ));
+    }
+    let base = state.ai_base.as_ref().clone();
+    let key = state.ai_key.as_ref().clone();
+    let model = payload
+        .model
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| state.ai_model.as_ref().clone());
+    let text =
+        tokio::task::spawn_blocking(move || notes_core::ai::call_ai(&base, &key, &model, &prompt))
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("IA: {e}")))?
+            .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(AiResponse { text }))
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -359,10 +439,17 @@ fn router(state: AppState) -> Router {
         .route("/search", post(search))
         .route("/git/log", get(git_log))
         .route("/git/commit", post(git_commit))
+        .route("/ai", post(ai_proxy))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth));
     Router::new()
         .route("/api/health", get(health))
         .nest("/api", api)
+        .route("/", get(index))
+        .route("/index.html", get(index))
+        .route("/app.js", get(app_js))
+        .route("/style.css", get(style_css))
+        .route("/manifest.webmanifest", get(manifest))
+        .route("/sw.js", get(sw_js))
         .with_state(state)
 }
 
@@ -392,9 +479,19 @@ async fn main() {
             eprintln!("ZERA_BIND inválido");
             std::process::exit(1);
         });
+    let ai_base = env::var("OMNIROUTE_BASE_URL")
+        .unwrap_or_else(|_| "https://omni.palito-77-216-139-36.sslip.io/api/v1".to_string());
+    let ai_model = env::var("OMNIROUTE_MODEL").unwrap_or_else(|_| "auto/coding:free".to_string());
+    let ai_key = env::var("OMNIROUTE_API_KEY").unwrap_or_default();
+    if ai_key.is_empty() {
+        eprintln!("OMNIROUTE_API_KEY no definido; /api/ai responderá 503");
+    }
     let state = AppState {
         vault: Arc::new(vault),
         token: Arc::new(token),
+        ai_key: Arc::new(ai_key),
+        ai_base: Arc::new(ai_base),
+        ai_model: Arc::new(ai_model),
     };
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
@@ -439,6 +536,15 @@ mod tests {
         let note = read_note(&root, "carpeta/Otra.md").unwrap();
         assert!(note.content.contains("Texto de prueba"));
         fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn web_assets_are_embedded() {
+        assert!(INDEX_HTML.contains("id=\"editor\""));
+        assert!(APP_JS.contains("/api/ai"));
+        assert!(STYLE_CSS.contains("color-scheme"));
+        let manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
+        assert_eq!(manifest["name"], "Zera");
     }
 
     #[test]

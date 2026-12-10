@@ -25,6 +25,7 @@ Aplicación de escritorio para capturar y conectar ideas sueltas —prédicas, p
 - `src/vault.rs`: recorrido de la bóveda, parseo de enlaces, frontmatter, plantillas y utilidades de fechas/nombres.
 - `src/git.rs`: backup Git local (init, commit, historial y restauración).
 - `src/ai.rs`: Llavero de macOS, llamada normal y streaming SSE a la API compatible con OpenAI.
+- `server/`: servicio HTTP (API + PWA embebida) para acceder a la bóveda desde el teléfono.
 
 La lógica de la bóveda no depende de `egui`, lo que permite reutilizarla en una futura versión web.
 
@@ -150,4 +151,13 @@ cargo test omniroute_stream_smoke_test -- --ignored
 - Endpoints: listar y crear notas (`GET`/`POST /api/notes`), leer, guardar y borrar (`GET`/`PUT`/`DELETE /api/notes/{ruta}`), buscar (`POST /api/search`) y Git (`GET /api/git/log`, `POST /api/git/commit`).
 - Las rutas se validan contra la raíz de la bóveda: se rechazan absolutas, `..` y enlaces simbólicos que salgan de ella.
 - Ejecutar en local: `cd server && cargo run`. Para probar: `curl -H "Authorization: Bearer …" http://127.0.0.1:3000/api/notes`.
-- Pruebas: `cd server && cargo test` (incluye validación de rutas, lectura/escritura y autenticación).
+- Pruebas: `cd server && cargo test` (incluye validación de rutas, lectura/escritura, autenticación y assets embebidos).
+
+## Fase 7b: PWA y proxy de IA
+
+- La PWA está embebida en el binario (`include_str!`): abre `http://<servidor>/` y funciona como app instalable (manifest y service worker).
+- La interfaz permite entrar con el token, buscar y crear notas, editar y guardar, borrar, hacer commit Git, ver el historial y preguntar a la IA.
+- `POST /api/ai` recibe `{ "prompt": "…", "model"?: "…" }` y consulta OmniRoute en el servidor. La API key **nunca** viaja al navegador: se lee de `OMNIROUTE_API_KEY`.
+- Variables nuevas: `OMNIROUTE_API_KEY` (obligatoria para `/api/ai`), `OMNIROUTE_BASE_URL` (por defecto el endpoint del VPS) y `OMNIROUTE_MODEL` (por defecto `auto/coding:free`).
+- Sin clave, `/api/ai` responde `503`; sin token, `401`; con `prompt` vacío, `400`.
+- El service worker guarda solo la interfaz (`/`, CSS, JS, manifest); las notas siempre se leen de la API y no se guardan en caché.

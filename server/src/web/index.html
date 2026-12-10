@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#16171c">
+  <title>Zera</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1>Zera</h1>
+    <input id="token" type="password" placeholder="Token de acceso" autocomplete="off">
+    <button id="login">Entrar</button>
+    <span id="status"></span>
+  </header>
+  <main id="app" class="hidden">
+    <aside id="sidebar">
+      <div class="row">
+        <input id="search" placeholder="Buscar notas…">
+        <button id="refresh">↻</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <input id="new-name" placeholder="Nombre de nota">
+        <button id="new-note">Nueva</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button id="git-commit">Guardar backup</button>
+        <button id="git-log">Historial</button>
+      </div>
+      <ul id="notes"></ul>
+    </aside>
+    <section id="workspace">
+      <div class="row">
+        <strong id="current">Sin nota</strong>
+        <button id="save" class="primary">Guardar</button>
+        <button id="delete" class="danger">Borrar</button>
+      </div>
+      <textarea id="editor" spellcheck="false" placeholder="Selecciona o crea una nota"></textarea>
+      <div id="log" class="hidden"></div>
+      <div class="row">
+        <input id="ai-prompt" placeholder="Pregunta a la IA sobre esta nota…">
+        <button id="ai-ask">Preguntar</button>
+      </div>
+      <div id="ai-result" class="hidden"></div>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

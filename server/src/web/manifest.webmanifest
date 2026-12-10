@@ -1,0 +1,11 @@
+{
+  "name": "Zera",
+  "short_name": "Zera",
+  "description": "Tu bóveda de ideas",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#16171c",
+  "theme_color": "#16171c",
+  "icons": []
+}
