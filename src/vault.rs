@@ -284,6 +284,14 @@ pub fn extract_tags(content: &str) -> Vec<String> {
 /// Reemplaza (o agrega) la línea de etiquetas de una nota.
 pub fn apply_tags(content: &str, tags: &[String]) -> String {
     let cleaned: Vec<String> = tags.iter().filter_map(|tag| normalize_tag(tag)).collect();
+    if has_frontmatter(content) {
+        let value = cleaned
+            .iter()
+            .map(|tag| format!("#{tag}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        return write_frontmatter(content, &[("tags", value)]);
+    }
     let mut lines: Vec<String> = content
         .lines()
         .filter(|line| {
@@ -339,6 +347,79 @@ pub fn parse_ai_tags(text: &str) -> Vec<String> {
         }
     }
     Vec::new()
+}
+
+/// Indica si el contenido comienza con un bloque de frontmatter YAML.
+pub fn has_frontmatter(content: &str) -> bool {
+    content.starts_with("---\n") || content.starts_with("---\r\n")
+}
+
+/// Parsea el frontmatter YAML de una nota.
+/// Devuelve los campos y el contenido restante sin el bloque.
+pub fn parse_frontmatter(content: &str) -> (Vec<(String, String)>, &str) {
+    if !has_frontmatter(content) {
+        return (Vec::new(), content);
+    }
+    let mut fields = Vec::new();
+    let mut consumed = 0usize;
+    for (index, line) in content.split_inclusive('\n').enumerate() {
+        consumed += line.len();
+        if index == 0 {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            return (fields, &content[consumed..]);
+        }
+        if let Some((key, value)) = trimmed.split_once(':') {
+            let key = key.trim().to_string();
+            let value = value
+                .trim()
+                .trim_matches(|c: char| c == '"' || c == '\'')
+                .to_string();
+            if !key.is_empty() {
+                fields.push((key, value));
+            }
+        }
+    }
+    (Vec::new(), content)
+}
+
+/// Agrega o actualiza campos del frontmatter YAML, conservando el cuerpo.
+pub fn write_frontmatter(content: &str, updates: &[(&str, String)]) -> String {
+    let (mut fields, body) = parse_frontmatter(content);
+    for (key, value) in updates {
+        if let Some(existing) = fields.iter_mut().find(|(k, _)| k == key) {
+            existing.1 = value.clone();
+        } else {
+            fields.push((key.to_string(), value.clone()));
+        }
+    }
+    if fields.is_empty() {
+        return body.to_string();
+    }
+    let mut out = String::from("---\n");
+    for (key, value) in fields {
+        out.push_str(&format!("{}: {}\n", key, value));
+    }
+    out.push_str("---\n");
+    out.push_str(body);
+    out
+}
+
+/// Renderiza una plantilla reemplazando `{{variable}}` por los valores dados.
+/// Las variables desconocidas se reemplazan por una cadena vacía.
+pub fn render_template(template: &str, vars: &[(&str, String)]) -> String {
+    let re = Regex::new(r"\{\{\s*(\w+)\s*\}\}").unwrap();
+    re.replace_all(template, |caps: &regex::Captures| {
+        let key = &caps[1];
+        vars.iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.as_str())
+            .unwrap_or("")
+            .to_string()
+    })
+    .into_owned()
 }
 
 /// Parsea un título sugerido por IA desde una línea `TÍTULO:`.
@@ -437,6 +518,42 @@ mod tests {
                 "oración".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn parse_and_write_frontmatter_preserves_body() {
+        let content = "---\ntipo: predica\nfecha: 2026-12-09\n---\n\n# Predica\n\nCuerpo.\n";
+        let (fields, body) = parse_frontmatter(content);
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0].0, "tipo");
+        assert_eq!(fields[1].1, "2026-12-09");
+        assert!(body.starts_with("\n# Predica"));
+
+        let updated = write_frontmatter(content, &[("tags", "#fe #gracia".to_string())]);
+        assert!(updated.contains("tags: #fe #gracia\n"));
+        assert!(updated.ends_with("Cuerpo.\n"));
+    }
+
+    #[test]
+    fn render_template_replaces_known_and_removes_unknown_variables() {
+        let template = "# {{titulo}}\n\nFecha: {{ fecha }} · Autor: {{autor}}\n";
+        let rendered = render_template(
+            template,
+            &[
+                ("titulo", "La gracia".to_string()),
+                ("fecha", "2026-12-09".to_string()),
+            ],
+        );
+        assert_eq!(rendered, "# La gracia\n\nFecha: 2026-12-09 · Autor: \n");
+    }
+
+    #[test]
+    fn apply_tags_writes_into_frontmatter_when_present() {
+        let content = "---\ntipo: predica\ntags: #viejo\n---\n\n# Nota\n";
+        let updated = apply_tags(content, &["fe".to_string(), "gracia".to_string()]);
+        assert!(updated.contains("tags: #fe #gracia\n"));
+        assert!(!updated.contains("#viejo"));
+        assert!(updated.ends_with("\n# Nota\n"));
     }
 
     #[test]

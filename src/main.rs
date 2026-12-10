@@ -2,11 +2,13 @@ use eframe::Storage;
 use eframe::egui;
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use notes_core::ai::{keychain_delete, keychain_get, keychain_set, stream_ai};
+use notes_core::git::{self, GitCommit};
 use notes_core::model::NoteLink;
 use notes_core::vault::{
     apply_tags, collect_markdown as collect_markdown_core, contains_word, extract_tags,
-    parse_ai_tags, parse_ai_title, parse_links, parse_wiki_links, rename_wiki_links,
-    replace_wiki_query, sanitize_note_name, timestamp_slug, today_ymd, wiki_query_at,
+    parse_ai_tags, parse_ai_title, parse_frontmatter, parse_links, parse_wiki_links,
+    rename_wiki_links, render_template, replace_wiki_query, sanitize_note_name, timestamp_slug,
+    today_ymd, wiki_query_at,
 };
 use regex::Regex;
 use screenshots::Screen;
@@ -22,6 +24,8 @@ const AI_BASE_STORAGE_KEY: &str = "ai_base_url";
 const AI_MODEL_STORAGE_KEY: &str = "ai_model";
 const THEME_STORAGE_KEY: &str = "theme_mode";
 const FONT_SIZE_STORAGE_KEY: &str = "ui_font_size";
+const GIT_ENABLED_STORAGE_KEY: &str = "git_backup_enabled";
+const GIT_INTERVAL_STORAGE_KEY: &str = "git_backup_interval";
 
 enum AiMessage {
     Delta(String),
@@ -120,6 +124,14 @@ fn main() -> eframe::Result<()> {
                 {
                     app.ui_font_size = size;
                 }
+                if let Some(enabled) = eframe::get_value::<bool>(storage, GIT_ENABLED_STORAGE_KEY) {
+                    app.git_enabled = enabled;
+                }
+                if let Some(interval) = eframe::get_value::<u32>(storage, GIT_INTERVAL_STORAGE_KEY)
+                    && (1..=1440).contains(&interval)
+                {
+                    app.git_interval_minutes = interval;
+                }
             }
             app.load_saved_ai_key();
 
@@ -191,6 +203,15 @@ struct ObsidianApp {
     ai_rx: Option<mpsc::Receiver<Result<AiMessage, String>>>,
     theme: ThemeMode,
     ui_font_size: f32,
+    templates: Vec<PathBuf>,
+    selected_template: Option<PathBuf>,
+    git_enabled: bool,
+    git_interval_minutes: u32,
+    git_last_commit: Option<Instant>,
+    git_status: String,
+    git_pending: usize,
+    git_history: Vec<GitCommit>,
+    git_history_open: bool,
 }
 
 impl Default for ObsidianApp {
@@ -254,6 +275,15 @@ impl Default for ObsidianApp {
             ai_rx: None,
             theme: ThemeMode::Dark,
             ui_font_size: 14.0,
+            templates: Vec::new(),
+            selected_template: None,
+            git_enabled: false,
+            git_interval_minutes: 15,
+            git_last_commit: None,
+            git_status: String::new(),
+            git_pending: 0,
+            git_history: Vec::new(),
+            git_history_open: false,
         }
     }
 }
@@ -373,6 +403,34 @@ impl eframe::App for ObsidianApp {
                         self.create_daily_note();
                     }
                 });
+
+                if !self.templates.is_empty() {
+                    ui.label(egui::RichText::new("Plantillas").small().weak());
+                    ui.horizontal_wrapped(|ui| {
+                        for template in self.templates.clone() {
+                            let name = template
+                                .file_stem()
+                                .map(|stem| stem.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            let active =
+                                self.selected_template.as_deref() == Some(template.as_path());
+                            if ui.selectable_label(active, name).clicked() {
+                                self.selected_template = if active { None } else { Some(template) };
+                            }
+                        }
+                    });
+                    if let Some(template) = &self.selected_template {
+                        let name = template
+                            .file_stem()
+                            .map(|stem| stem.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        ui.label(
+                            egui::RichText::new(format!("La próxima nota usará «{name}»"))
+                                .small()
+                                .weak(),
+                        );
+                    }
+                }
 
                 ui.horizontal(|ui| {
                     ui.add(
@@ -503,6 +561,7 @@ impl eframe::App for ObsidianApp {
         self.show_quick_capture(ctx);
         self.show_note_dialogs(ctx);
         self.show_command_palette(ctx);
+        self.show_git_history(ctx);
     }
 
     fn save(&mut self, storage: &mut dyn Storage) {
@@ -517,6 +576,12 @@ impl eframe::App for ObsidianApp {
         };
         eframe::set_value(storage, THEME_STORAGE_KEY, &theme);
         eframe::set_value(storage, FONT_SIZE_STORAGE_KEY, &self.ui_font_size);
+        eframe::set_value(storage, GIT_ENABLED_STORAGE_KEY, &self.git_enabled);
+        eframe::set_value(
+            storage,
+            GIT_INTERVAL_STORAGE_KEY,
+            &self.git_interval_minutes,
+        );
     }
 }
 
@@ -525,7 +590,144 @@ impl ObsidianApp {
         collect_markdown_core(dir, out);
     }
 
+    fn templates_dir(&self) -> Option<PathBuf> {
+        self.notes_dir
+            .as_ref()
+            .map(|dir| dir.join(".zera").join("templates"))
+    }
+
+    /// Crea plantillas básicas la primera vez y carga las disponibles.
+    fn ensure_default_templates(&mut self) {
+        let Some(dir) = self.templates_dir() else {
+            self.templates.clear();
+            return;
+        };
+        if !dir.exists() {
+            if fs::create_dir_all(&dir).is_err() {
+                return;
+            }
+            let defaults = [
+                (
+                    "Predica.md",
+                    "---\ntipo: predica\nfecha: {{fecha}}\ntags: #predica\n---\n\n# {{titulo}}\n\n## Texto base\n\n## Ideas sueltas\n- \n\n## Próximo paso\n- \n",
+                ),
+                (
+                    "Proyecto.md",
+                    "---\ntipo: proyecto\nfecha: {{fecha}}\ntags: #proyecto\n---\n\n# {{titulo}}\n\n## Objetivo\n\n## Tareas\n- [ ] \n\n## Recursos\n- [[]]\n",
+                ),
+                (
+                    "Nota rápida.md",
+                    "---\ntipo: nota\nfecha: {{fecha}}\n---\n\n# {{titulo}}\n\n",
+                ),
+            ];
+            for (name, body) in defaults {
+                let _ = fs::write(dir.join(name), body);
+            }
+        }
+        self.refresh_templates();
+    }
+
+    fn refresh_templates(&mut self) {
+        let Some(dir) = self.templates_dir() else {
+            self.templates.clear();
+            return;
+        };
+        let mut templates = Vec::new();
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                    templates.push(path);
+                }
+            }
+        }
+        templates.sort();
+        self.templates = templates;
+        if self
+            .selected_template
+            .as_ref()
+            .is_some_and(|path| !self.templates.contains(path))
+        {
+            self.selected_template = None;
+        }
+    }
+
+    fn refresh_git_history(&mut self) {
+        if let Some(dir) = &self.notes_dir
+            && git::is_repo(dir)
+        {
+            self.git_history = git::log(dir, 20);
+            self.git_pending = git::changed_count(dir);
+        } else {
+            self.git_history.clear();
+            self.git_pending = 0;
+        }
+    }
+
+    /// Confirma los cambios de la bóveda si el backup está activo.
+    fn git_backup(&mut self, reason: &str, throttle: bool) {
+        if !self.git_enabled {
+            return;
+        }
+        let Some(dir) = self.notes_dir.clone() else {
+            return;
+        };
+        if throttle
+            && self.git_last_commit.is_some_and(|last| {
+                last.elapsed() < Duration::from_secs(self.git_interval_minutes as u64 * 60)
+            })
+        {
+            return;
+        }
+        if !git::git_available() {
+            self.git_status = "Git no está instalado".to_string();
+            return;
+        }
+        match git::commit(&dir, &format!("Zera: {reason}")) {
+            Ok(Some(hash)) => {
+                self.git_status = format!("Backup {hash} guardado");
+                self.git_last_commit = Some(Instant::now());
+                self.refresh_git_history();
+            }
+            Ok(None) => {}
+            Err(e) => self.git_status = format!("Error de Git: {e}"),
+        }
+    }
+
+    fn git_init_now(&mut self) {
+        let Some(dir) = self.notes_dir.clone() else {
+            self.git_status = "Abre una bóveda primero".to_string();
+            return;
+        };
+        match git::init_repo(&dir) {
+            Ok(()) => {
+                self.git_status = "Repositorio Git listo".to_string();
+                self.refresh_git_history();
+            }
+            Err(e) => self.git_status = format!("Error de Git: {e}"),
+        }
+    }
+
+    fn git_commit_now(&mut self) {
+        let Some(dir) = self.notes_dir.clone() else {
+            self.git_status = "Abre una bóveda primero".to_string();
+            return;
+        };
+        match git::commit(&dir, "Zera: guardado manual") {
+            Ok(Some(hash)) => {
+                self.git_status = format!("Backup {hash} guardado");
+                self.git_last_commit = Some(Instant::now());
+                self.refresh_git_history();
+            }
+            Ok(None) => self.git_status = "No hay cambios para guardar".to_string(),
+            Err(e) => self.git_status = format!("Error de Git: {e}"),
+        }
+    }
+
     fn refresh_notes(&mut self) {
+        if self.notes_dir.as_ref().is_some_and(|dir| dir.is_dir()) {
+            self.ensure_default_templates();
+        }
         let mut notes = Vec::new();
         if let Some(dir) = &self.notes_dir {
             if dir.is_dir() {
@@ -551,6 +753,7 @@ impl ObsidianApp {
             self.dirty = false;
         }
 
+        self.refresh_git_history();
         self.reindex();
     }
 
@@ -690,6 +893,12 @@ impl ObsidianApp {
     }
 
     fn create_note(&mut self, name: Option<&str>) {
+        let template = self.selected_template.clone();
+        self.selected_template = None;
+        self.create_note_with_template(name, template);
+    }
+
+    fn create_note_with_template(&mut self, name: Option<&str>, template: Option<PathBuf>) {
         if self.dirty {
             self.save_note();
             if self.dirty {
@@ -715,12 +924,34 @@ impl ObsidianApp {
             counter += 1;
         }
 
-        let content = format!("# {}\n\n", path.file_stem().unwrap().to_string_lossy());
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| base.clone());
+        let (year, month, day) = today_ymd();
+        let content = match template {
+            Some(template) => {
+                let raw =
+                    fs::read_to_string(&template).unwrap_or_else(|_| format!("# {}\n\n", stem));
+                render_template(
+                    &raw,
+                    &[
+                        ("titulo", stem.clone()),
+                        ("fecha", format!("{:04}-{:02}-{:02}", year, month, day)),
+                        ("dia", format!("{:02}", day)),
+                        ("anio", format!("{:04}", year)),
+                        ("mes", format!("{:02}", month)),
+                    ],
+                )
+            }
+            None => format!("# {}\n\n", stem),
+        };
         match fs::write(&path, content) {
             Ok(()) => {
                 self.search_query.clear();
                 self.refresh_notes();
                 self.load_note(path);
+                self.git_backup("nueva nota", false);
             }
             Err(e) => {
                 self.status = format!("No se pudo crear la nota: {}", e);
@@ -747,10 +978,31 @@ impl ObsidianApp {
         let name = format!("{:04}-{:02}-{:02}", y, m, d);
         let path = dir.join(format!("{}.md", name));
         if !path.exists() {
-            let content = format!(
-                "# {}\n\n## Ideas sueltas\n- \n\n## Conexiones\n- [[]]\n\n## Próximo paso\n- \n",
-                name
-            );
+            let template = self.templates.iter().find(|template| {
+                template
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().to_lowercase().contains("diar"))
+                    .unwrap_or(false)
+            });
+            let content = match template {
+                Some(template) => {
+                    let raw = fs::read_to_string(template).unwrap_or_default();
+                    render_template(
+                        &raw,
+                        &[
+                            ("titulo", name.clone()),
+                            ("fecha", name.clone()),
+                            ("dia", format!("{:02}", d)),
+                            ("anio", format!("{:04}", y)),
+                            ("mes", format!("{:02}", m)),
+                        ],
+                    )
+                }
+                None => format!(
+                    "# {}\n\n## Ideas sueltas\n- \n\n## Conexiones\n- [[]]\n\n## Próximo paso\n- \n",
+                    name
+                ),
+            };
             if let Err(e) = fs::write(&path, content) {
                 self.status = format!("No se pudo crear la nota diaria: {}", e);
                 return;
@@ -760,6 +1012,7 @@ impl ObsidianApp {
         self.search_query.clear();
         self.refresh_notes();
         self.load_note(path);
+        self.git_backup("nota diaria", false);
     }
 
     fn load_note(&mut self, path: PathBuf) {
@@ -832,6 +1085,7 @@ impl ObsidianApp {
                     self.dirty = false;
                     self.status.clear();
                     self.reindex();
+                    self.git_backup("cambios guardados", true);
                 }
                 Err(e) => {
                     self.status = format!("No se pudo guardar: {}", e);
@@ -1028,11 +1282,12 @@ impl ObsidianApp {
     }
 
     fn build_preview_markdown(&self) -> (String, Vec<(String, String, Option<String>)>) {
+        let (_, source) = parse_frontmatter(&self.note_content);
         let mut output = String::new();
         let mut links = Vec::new();
         let mut in_fence = false;
 
-        for line in self.note_content.split_inclusive('\n') {
+        for line in source.split_inclusive('\n') {
             if line.trim_start().starts_with("```") {
                 in_fence = !in_fence;
                 output.push_str(line);
@@ -1082,6 +1337,23 @@ impl ObsidianApp {
     }
 
     fn show_preview(&mut self, ui: &mut egui::Ui) {
+        let fields: Vec<(String, String)> = parse_frontmatter(&self.note_content)
+            .0
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        if !fields.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for (key, value) in &fields {
+                    ui.label(
+                        egui::RichText::new(format!("{key}: {value}"))
+                            .small()
+                            .weak(),
+                    );
+                }
+            });
+            ui.separator();
+        }
         let (markdown, links) = self.build_preview_markdown();
         for (key, _, _) in &links {
             self.commonmark_cache.add_link_hook(key.clone());
@@ -1552,6 +1824,7 @@ impl ObsidianApp {
                 self.load_note(path);
                 self.status = "Etiquetas aplicadas".to_string();
                 self.ai_status = self.status.clone();
+                self.git_backup("etiquetas aplicadas", false);
             }
             Err(err) => self.ai_status = format!("No se pudieron aplicar etiquetas: {err}"),
         }
@@ -1674,6 +1947,8 @@ impl ObsidianApp {
                 ui.label(egui::RichText::new("Asistente IA").strong());
                 self.show_ai_config(ui);
                 ui.separator();
+                self.show_git_settings(ui);
+                ui.separator();
                 ui.label(
                     egui::RichText::new(
                         "Los ajustes de tema y tamaño se guardan al cerrar la app.",
@@ -1682,6 +1957,99 @@ impl ObsidianApp {
                     .weak(),
                 );
             });
+    }
+
+    fn show_git_settings(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Backup Git").strong());
+        if !git::git_available() {
+            ui.label(egui::RichText::new("Git no está instalado").small().weak());
+            return;
+        }
+        ui.checkbox(&mut self.git_enabled, "Guardar cambios automáticamente");
+        ui.horizontal(|ui| {
+            ui.label("Intervalo (minutos)");
+            ui.add(egui::DragValue::new(&mut self.git_interval_minutes).clamp_range(1..=1440));
+        });
+        let repo = self.notes_dir.as_ref().is_some_and(|dir| git::is_repo(dir));
+        ui.horizontal_wrapped(|ui| {
+            if !repo && ui.button("Iniciar repositorio").clicked() {
+                self.git_init_now();
+            }
+            if repo && ui.button("Guardar ahora").clicked() {
+                self.git_commit_now();
+            }
+            if repo && ui.button("Ver historial").clicked() {
+                self.git_history_open = true;
+                self.refresh_git_history();
+            }
+        });
+        ui.label(
+            egui::RichText::new(format!("Cambios sin confirmar: {}", self.git_pending))
+                .small()
+                .weak(),
+        );
+        if !self.git_status.is_empty() {
+            ui.label(egui::RichText::new(&self.git_status).small());
+        }
+        ui.label(
+            egui::RichText::new("La historia se guarda en .git dentro de la bóveda.")
+                .small()
+                .weak(),
+        );
+    }
+
+    fn show_git_history(&mut self, ctx: &egui::Context) {
+        if !self.git_history_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Historial de backups")
+            .open(&mut open)
+            .default_size(egui::vec2(560.0, 440.0))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if self.git_history.is_empty() {
+                        ui.label("Todavía no hay backups.");
+                        return;
+                    }
+                    let dir = self.notes_dir.clone();
+                    let mut restore: Option<(String, String)> = None;
+                    for commit in self.git_history.clone() {
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(&commit.hash).monospace().small());
+                            ui.label(egui::RichText::new(&commit.date).small().weak());
+                        });
+                        ui.label(&commit.message);
+                        for file in &commit.files {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(file).small().weak());
+                                if ui.small_button("Restaurar").clicked() {
+                                    restore = Some((commit.hash.clone(), file.clone()));
+                                }
+                            });
+                        }
+                    }
+                    if let Some((hash, file)) = restore
+                        && let Some(dir) = dir
+                    {
+                        match git::restore_to_note(&dir, &hash, &file) {
+                            Ok(path) => {
+                                let name = path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                self.status = format!("Versión restaurada como {name}");
+                                self.refresh_notes();
+                            }
+                            Err(e) => self.status = format!("No se pudo restaurar: {e}"),
+                        }
+                    }
+                });
+            });
+        if !open {
+            self.git_history_open = false;
+        }
     }
 
     fn show_ai_panel(&mut self, ui: &mut egui::Ui) {
@@ -1931,6 +2299,7 @@ impl ObsidianApp {
                 } else {
                     "Nota renombrada".to_string()
                 };
+                self.git_backup("nota renombrada", false);
             }
             Err(e) => self.status = format!("No se pudo renombrar: {e}"),
         }
@@ -1941,6 +2310,7 @@ impl ObsidianApp {
             Ok(()) => {
                 self.refresh_notes();
                 self.status = "Nota eliminada".to_string();
+                self.git_backup("nota eliminada", false);
             }
             Err(e) => self.status = format!("No se pudo eliminar: {e}"),
         }
@@ -2041,6 +2411,8 @@ impl ObsidianApp {
                     ("Asistente IA", "ai"),
                     ("Renombrar nota", "rename"),
                     ("Eliminar nota", "delete"),
+                    ("Guardar backup Git", "git_commit"),
+                    ("Ver historial Git", "git_history"),
                     ("Abrir bóveda", "vault"),
                 ];
                 egui::ScrollArea::vertical()
@@ -2080,6 +2452,11 @@ impl ObsidianApp {
             "connections" => self.panel_mode = PanelMode::Connections,
             "settings" => self.panel_mode = PanelMode::Settings,
             "ai" => self.ai_visible = true,
+            "git_commit" => self.git_commit_now(),
+            "git_history" => {
+                self.git_history_open = true;
+                self.refresh_git_history();
+            }
             "rename" => {
                 if let Some(path) = self.selected_note.clone() {
                     self.rename_name = path

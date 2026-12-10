@@ -13,6 +13,8 @@ Aplicación de escritorio para capturar y conectar ideas sueltas —prédicas, p
 - Panel de conexiones con enlaces salientes y backlinks; los enlaces rotos se marcan en rojo.
 - Grafo central con zoom, desplazamiento y arrastre de nodos.
 - Ventana flotante de IA conectada a cualquier API compatible con OpenAI. Por defecto usa OmniRoute y el modelo `auto/coding:free`.
+- Plantillas con variables `{{titulo}}`, `{{fecha}}`, `{{dia}}`, `{{mes}}` y `{{anio}}`, y frontmatter YAML en las notas.
+- Backup automático de la bóveda con Git local: historial, restauración de versiones y confirmación manual.
 - La API key se guarda en el Llavero de macOS, nunca en el código ni en la configuración.
 
 ## Estructura
@@ -20,7 +22,8 @@ Aplicación de escritorio para capturar y conectar ideas sueltas —prédicas, p
 - `src/main.rs`: interfaz `eframe/egui`, estado de la aplicación y pegamento con la UI.
 - `src/lib.rs`: librería `notes_core`.
 - `src/model.rs`: tipos compartidos de notas y enlaces.
-- `src/vault.rs`: recorrido de la bóveda, parseo de enlaces y utilidades de fechas/nombres.
+- `src/vault.rs`: recorrido de la bóveda, parseo de enlaces, frontmatter, plantillas y utilidades de fechas/nombres.
+- `src/git.rs`: backup Git local (init, commit, historial y restauración).
 - `src/ai.rs`: Llavero de macOS, llamada normal y streaming SSE a la API compatible con OpenAI.
 
 La lógica de la bóveda no depende de `egui`, lo que permite reutilizarla en una futura versión web.
@@ -37,7 +40,7 @@ Para una captura automática:
 cargo run -- --screenshot /ruta/captura.png
 ```
 
-El nombre visible y el identificador de persistencia son **Zera**. La configuración (bóveda, tema, tamaño de letra, base URL y modelo de IA) se guarda en:
+El nombre visible y el identificador de persistencia son **Zera**. La configuración (bóveda, tema, tamaño de letra, base URL, modelo de IA y backup Git) se guarda en:
 
 ```text
 ~/Library/Application Support/Zera/app.ron
@@ -118,3 +121,22 @@ cargo test omniroute_stream_smoke_test -- --ignored
 - Los botones **🏷 Etiquetas** y **✎ Título** permiten pedir solo una de las dos correcciones.
 - Las propuestas aparecen en **Correcciones propuestas**: **Aplicar etiquetas** reemplaza o agrega la línea `tags:`, y **Aplicar titulo** renombra el archivo actualizando los enlaces de toda la bóveda.
 - La IA solo propone: nada se escribe en la nota hasta que confirmes con los botones de aplicación.
+
+## Fase 5: estructura y respaldo
+
+### Plantillas y frontmatter
+
+- La primera vez que abres una bóveda se crean plantillas en `.zera/templates` (carpeta oculta, no aparece como nota): **Predica**, **Proyecto** y **Nota rápida**.
+- Selecciona una plantilla en la barra lateral y la próxima nota (o la nota creada con **Crear**) se genera con su contenido. La nota diaria usa una plantilla cuyo nombre contenga «diar» si existe.
+- Las variables `{{titulo}}`, `{{fecha}}`, `{{dia}}`, `{{mes}}` y `{{anio}}` se sustituyen al crear; las desconocidas se dejan vacías.
+- El frontmatter YAML entre `---` se interpreta: sus campos se muestran arriba en la vista previa y el cuerpo se renderiza sin el bloque.
+- **Aplicar etiquetas** escribe dentro del frontmatter cuando la nota lo tiene; si no, mantiene la línea `tags:`.
+
+### Backup Git
+
+- En **Ajustes → Backup Git** puedes activar el guardado automático, elegir el intervalo (1–1440 minutos) e iniciar el repositorio.
+- Git usa una identidad local (`Zera <zera@local>`), sin depender de tu configuración global.
+- Se confirman automáticamente los cambios al guardar, crear, renombrar o eliminar notas, y al aplicar etiquetas con IA; el intervalo evita confirmaciones excesivas.
+- **Guardar ahora** genera un backup manual; **Ver historial** (o `Cmd/Ctrl+P` → *Ver historial Git*) muestra los commits con sus archivos.
+- **Restaurar** recupera una versión anterior como una nota nueva (`nombre-hash.md`), sin sobrescribir la nota actual.
+- Toda la historia vive en `.git` dentro de la bóveda; no se envía a ningún servidor.
