@@ -11,6 +11,7 @@ use notes_core::vault::{
     today_ymd, wiki_query_at,
 };
 use regex::Regex;
+#[cfg(feature = "desktop-screenshot")]
 use screenshots::Screen;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
@@ -354,6 +355,7 @@ impl eframe::App for ObsidianApp {
 
         if self.screenshot_mode {
             self.frames_passed += 1;
+            #[cfg(feature = "desktop-screenshot")]
             if self.frames_passed == 10
                 && let Some(path) = &self.screenshot_file
             {
@@ -364,6 +366,11 @@ impl eframe::App for ObsidianApp {
                     let _ = image.save(path);
                 }
                 std::process::exit(0);
+            }
+            #[cfg(not(feature = "desktop-screenshot"))]
+            if self.frames_passed == 10 {
+                eprintln!("Captura de pantalla no disponible en este build.");
+                std::process::exit(2);
             }
             ctx.request_repaint();
         }

@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-zera = { path = ".." }
+zera = { path = "..", default-features = false }
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 serde = { version = "1", features = ["derive"] }
