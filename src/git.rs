@@ -1,11 +1,12 @@
 //! Backup automático de la bóveda usando Git local.
 //! Toda la historia se guarda dentro de la carpeta `.git` de la bóveda.
 
+use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct GitCommit {
     pub hash: String,
     pub message: String,

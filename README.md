@@ -140,3 +140,14 @@ cargo test omniroute_stream_smoke_test -- --ignored
 - **Guardar ahora** genera un backup manual; **Ver historial** (o `Cmd/Ctrl+P` → *Ver historial Git*) muestra los commits con sus archivos.
 - **Restaurar** recupera una versión anterior como una nota nueva (`nombre-hash.md`), sin sobrescribir la nota actual.
 - Toda la historia vive en `.git` dentro de la bóveda; no se envía a ningún servidor.
+
+## Fase 7a: servicio API
+
+`server/` contiene `zera-server`, un servicio HTTP (Axum) que expone la misma bóveda para clientes web y móviles.
+
+- Configuración por variables de entorno: `ZERA_VAULT` (ruta de la bóveda), `ZERA_AUTH_TOKEN` (token Bearer) y `ZERA_BIND` (por defecto `127.0.0.1:3000`).
+- Todas las rutas `/api/*`, salvo `/api/health`, exigen `Authorization: Bearer <token>`; la comparación es de tiempo constante.
+- Endpoints: listar y crear notas (`GET`/`POST /api/notes`), leer, guardar y borrar (`GET`/`PUT`/`DELETE /api/notes/{ruta}`), buscar (`POST /api/search`) y Git (`GET /api/git/log`, `POST /api/git/commit`).
+- Las rutas se validan contra la raíz de la bóveda: se rechazan absolutas, `..` y enlaces simbólicos que salgan de ella.
+- Ejecutar en local: `cd server && cargo run`. Para probar: `curl -H "Authorization: Bearer …" http://127.0.0.1:3000/api/notes`.
+- Pruebas: `cd server && cargo test` (incluye validación de rutas, lectura/escritura y autenticación).
