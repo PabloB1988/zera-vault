@@ -27,7 +27,15 @@ header {
   border-bottom: 1px solid var(--line);
 }
 header h1 { font-size: 16px; margin: 0 12px 0 0; color: var(--accent); }
+#tabs { display: flex; gap: 6px; padding: 6px 12px 0; background: var(--panel); border-bottom: 1px solid var(--line); }
+#tabs button { border-bottom-color: transparent; border-radius: 6px 6px 0 0; }
+#tabs button.active { background: var(--accent); color: #15151a; font-weight: 600; }
 main { flex: 1; display: flex; min-height: 0; }
+#capture-view { flex: 1; display: flex; flex-direction: column; gap: 8px; padding: 16px; min-height: 0; }
+#capture-text { flex: 1; min-height: 140px; resize: none; font-size: 16px; line-height: 1.5; width: 100%; }
+.muted { color: var(--muted); }
+#reclassify-box { background: #191a20; border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
+#review-view { flex: 1; display: flex; min-height: 0; }
 #sidebar {
   width: 280px;
   flex-shrink: 0;
@@ -69,6 +77,8 @@ button.danger:hover { border-color: var(--danger); color: var(--danger); }
 .hidden { display: none !important; }
 @media (max-width: 700px) {
   body { height: auto; min-height: 100vh; }
+  #capture-view { min-height: 60vh; }
   main { flex-direction: column; }
+  #review-view { flex-direction: column; }
   #sidebar { width: 100%; max-height: 38vh; border-right: 0; border-bottom: 1px solid var(--line); }
 }

@@ -15,35 +15,55 @@
     <button id="login">Entrar</button>
     <span id="status"></span>
   </header>
+  <nav id="tabs">
+    <button id="tab-capture" class="active">Capturar</button>
+    <button id="tab-review">Revisar</button>
+  </nav>
   <main id="app" class="hidden">
-    <aside id="sidebar">
+    <section id="capture-view">
+      <textarea id="capture-text" spellcheck="false" placeholder="Escribe una idea, una nota suelta, un pensamiento…"></textarea>
       <div class="row">
-        <input id="search" placeholder="Buscar notas…">
-        <button id="refresh">↻</button>
+        <button id="capture-save" class="primary">Guardar y clasificar</button>
+        <span id="capture-hint" class="muted"></span>
       </div>
-      <div class="row" style="margin-top:8px">
-        <input id="new-name" placeholder="Nombre de nota">
-        <button id="new-note">Nueva</button>
-      </div>
-      <div class="row" style="margin-top:8px">
-        <button id="git-commit">Guardar backup</button>
-        <button id="git-log">Historial</button>
-      </div>
-      <ul id="notes"></ul>
-    </aside>
-    <section id="workspace">
-      <div class="row">
-        <strong id="current">Sin nota</strong>
-        <button id="save" class="primary">Guardar</button>
-        <button id="delete" class="danger">Borrar</button>
-      </div>
-      <textarea id="editor" spellcheck="false" placeholder="Selecciona o crea una nota"></textarea>
-      <div id="log" class="hidden"></div>
-      <div class="row">
-        <input id="ai-prompt" placeholder="Pregunta a la IA sobre esta nota…">
-        <button id="ai-ask">Preguntar</button>
-      </div>
-      <div id="ai-result" class="hidden"></div>
+    </section>
+    <section id="review-view" class="hidden">
+      <aside id="sidebar">
+        <div class="row">
+          <input id="search" placeholder="Buscar notas…">
+          <button id="refresh">↻</button>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <input id="new-name" placeholder="Nombre de nota">
+          <button id="new-note">Nueva</button>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <button id="git-commit">Guardar backup</button>
+          <button id="git-log">Historial</button>
+        </div>
+        <ul id="notes"></ul>
+      </aside>
+      <section id="workspace">
+        <div class="row">
+          <strong id="current">Sin nota</strong>
+          <button id="save" class="primary">Guardar</button>
+          <button id="delete" class="danger">Borrar</button>
+        </div>
+        <div id="reclassify-box">
+          <div class="row">
+            <input id="folder-edit" placeholder="Carpeta (ej. Biblia)">
+            <button id="reclassify-save">Reclasificar</button>
+          </div>
+          <input id="tag-edit" placeholder="Etiquetas separadas por coma: fe, app, idea" style="width:100%;margin-top:6px">
+        </div>
+        <textarea id="editor" spellcheck="false" placeholder="Selecciona o crea una nota"></textarea>
+        <div id="log" class="hidden"></div>
+        <div class="row">
+          <input id="ai-prompt" placeholder="Pregunta a la IA sobre esta nota…">
+          <button id="ai-ask">Preguntar</button>
+        </div>
+        <div id="ai-result" class="hidden"></div>
+      </section>
     </section>
   </main>
   <script src="/app.js"></script>

@@ -1,4 +1,4 @@
-const CACHE = 'zera-shell-v1';
+const CACHE = 'zera-shell-v2';
 const SHELL = ['/', '/style.css', '/app.js', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {

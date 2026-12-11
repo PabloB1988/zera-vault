@@ -14,7 +14,8 @@ use axum::{
 };
 use notes_core::git::{self, GitCommit};
 use notes_core::vault::{
-    collect_markdown, extract_tags, render_template, sanitize_note_name, timestamp_slug,
+    apply_tags, collect_markdown, extract_tags, render_template, sanitize_note_name,
+    timestamp_slug, write_frontmatter,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -95,6 +96,43 @@ struct AiPayload {
 #[derive(Serialize)]
 struct AiResponse {
     text: String,
+}
+
+#[derive(Deserialize)]
+struct CapturePayload {
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct ReclassifyPayload {
+    path: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    folder: String,
+}
+
+#[derive(Deserialize)]
+struct Classification {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    folder: String,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct CaptureResponse {
+    path: String,
+    folder: String,
+    tags: Vec<String>,
+    classified: bool,
+}
+
+#[derive(Serialize)]
+struct ReclassifyResponse {
+    path: String,
 }
 
 fn safe_path(root: &StdPath, relative: &str) -> ApiResult<PathBuf> {
@@ -217,6 +255,88 @@ fn unique_relative(root: &StdPath, stem: &str) -> ApiResult<String> {
         StatusCode::CONFLICT,
         "No se encontró un nombre disponible",
     ))
+}
+
+/// Normaliza una carpeta propuesta por la IA: una o varias componentes limpias, sin `..`.
+fn sanitize_folder(value: &str) -> String {
+    value
+        .replace('\\', "/")
+        .split('/')
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && *part != "." && *part != "..")
+        .take(3)
+        .map(|part| sanitize_note_name(part))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Nombre único dentro de una carpeta (o en la raíz si la carpeta está vacía).
+fn unique_in_folder(root: &StdPath, folder: &str, stem: &str) -> ApiResult<String> {
+    let target = |name: &str| {
+        if folder.is_empty() {
+            name.to_string()
+        } else {
+            format!("{folder}/{name}")
+        }
+    };
+    let base = format!("{stem}.md");
+    if !safe_path(root, &target(&base))?.exists() {
+        return Ok(target(&base));
+    }
+    for index in 1..1000 {
+        let name = format!("{stem}-{index}.md");
+        if !safe_path(root, &target(&name))?.exists() {
+            return Ok(target(&name));
+        }
+    }
+    Err(err(
+        StatusCode::CONFLICT,
+        "No se encontró un nombre disponible en la carpeta",
+    ))
+}
+
+/// Llama a OmniRoute de forma bloqueante (el llamador debe usar spawn_blocking).
+fn call_ai_blocking(state: &AppState, prompt: &str) -> ApiResult<String> {
+    if state.ai_key.is_empty() {
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Falta la clave de OmniRoute en el servidor",
+        ));
+    }
+    notes_core::ai::call_ai(
+        state.ai_base.as_ref(),
+        state.ai_key.as_ref(),
+        state.ai_model.as_ref(),
+        prompt,
+    )
+    .map_err(|e| err(StatusCode::BAD_GATEWAY, e))
+}
+
+/// Extrae un objeto JSON de una respuesta de IA que puede venir entre ``` y con texto alrededor.
+fn parse_classification(raw: &str) -> Option<Classification> {
+    let json = raw
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let start = json.find('{')?;
+    let end = json.rfind('}')? + 1;
+    if end <= start {
+        return None;
+    }
+    serde_json::from_str(&json[start..end]).ok()
+}
+
+fn classification_prompt(content: &str) -> String {
+    let excerpt: String = content.chars().take(2500).collect();
+    format!(
+        "Clasifica la nota siguiente. Responde SOLO con JSON válido, sin explicación ni markdown, \
+         con este formato exacto: {{\"title\":\"título corto\",\"folder\":\"categoría\",\"tags\":[\"etiqueta1\",\"etiqueta2\"]}}.\n\
+         Reglas: usa español; crea entre 2 y 4 etiquetas libres según el contenido (sin #); \
+         la carpeta es una categoría breve de una sola palabra (por ejemplo Biblia, App, Ideas, Personal, Trabajo); \
+         el título resume la nota en pocas palabras.\n\nNota:\n---\n{excerpt}\n---"
+    )
 }
 
 const INDEX_HTML: &str = include_str!("web/index.html");
@@ -404,6 +524,117 @@ async fn ai_proxy(
     Ok(Json(AiResponse { text }))
 }
 
+/// Captura rápida: guarda una nota suelta y la clasifica con IA (carpeta + etiquetas libres).
+async fn capture(
+    State(state): State<AppState>,
+    Json(payload): Json<CapturePayload>,
+) -> ApiResult<Json<CaptureResponse>> {
+    let raw = payload.content.trim();
+    if raw.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "Escribe una nota"));
+    }
+    let prompt = classification_prompt(raw);
+    let classified = tokio::task::spawn_blocking({
+        let state = state.clone();
+        move || call_ai_blocking(&state, &prompt)
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("IA: {e}")))?
+    .ok()
+    .and_then(|text| parse_classification(&text));
+    let was_classified = classified.is_some();
+
+    let (title, folder, tags) = match classified {
+        Some(c) => {
+            let title = c
+                .title
+                .trim()
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('#')
+                .trim()
+                .to_string();
+            let title = if title.is_empty() {
+                format!("Nota {}", timestamp_slug())
+            } else {
+                title
+            };
+            let folder = sanitize_folder(&c.folder);
+            let tags: Vec<String> = c
+                .tags
+                .iter()
+                .flat_map(|tag| tag.split(','))
+                .map(|tag| tag.trim().trim_start_matches('#').trim().to_string())
+                .filter(|tag| !tag.is_empty())
+                .take(6)
+                .collect();
+            (title, folder, tags)
+        }
+        None => (
+            format!("Nota {}", timestamp_slug()),
+            "inbox".to_string(),
+            vec!["inbox".to_string()],
+        ),
+    };
+
+    let lines: Vec<&str> = raw.lines().collect();
+    let skip = usize::from(lines.first().is_some_and(|line| line.trim_start().starts_with('#')));
+    let body = lines[skip..].join("\n").trim().to_string();
+    let mut content = if body.is_empty() {
+        format!("# {title}\n")
+    } else {
+        format!("# {title}\n\n{body}\n")
+    };
+    content = write_frontmatter(
+        &content,
+        &[("title", title.clone()), ("carpeta", folder.clone())],
+    );
+    content = apply_tags(&content, &tags);
+
+    let stem = sanitize_note_name(&title);
+    let relative = unique_in_folder(&state.vault, &folder, &stem)?;
+    write_note(&state.vault, &relative, &content)?;
+    let tags = extract_tags(&content);
+    Ok(Json(CaptureResponse {
+        path: relative,
+        folder,
+        tags,
+        classified: was_classified,
+    }))
+}
+
+/// Reclasificación manual: cambia etiquetas y/o carpeta de una nota existente.
+async fn reclassify(
+    State(state): State<AppState>,
+    Json(payload): Json<ReclassifyPayload>,
+) -> ApiResult<Json<ReclassifyResponse>> {
+    let note = read_note(&state.vault, &payload.path)?;
+    let folder = sanitize_folder(&payload.folder);
+    let old_name = StdPath::new(&payload.path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("Nota.md");
+    let stem = old_name.strip_suffix(".md").unwrap_or(old_name);
+    let stem = sanitize_note_name(stem);
+
+    let mut content = apply_tags(&note.content, &payload.tags);
+    content = write_frontmatter(&content, &[("carpeta", folder.clone())]);
+    let target = unique_in_folder(&state.vault, &folder, &stem)?;
+    write_note(&state.vault, &target, &content)?;
+    if target != payload.path {
+        let old_path = safe_path(&state.vault, &payload.path)?;
+        fs::remove_file(&old_path).map_err(|e| {
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("No se pudo mover la nota: {e}"),
+            )
+        })?;
+    }
+    Ok(Json(ReclassifyResponse { path: target }))
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -440,6 +671,8 @@ fn router(state: AppState) -> Router {
         .route("/git/log", get(git_log))
         .route("/git/commit", post(git_commit))
         .route("/ai", post(ai_proxy))
+        .route("/capture", post(capture))
+        .route("/reclassify", post(reclassify))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth));
     Router::new()
         .route("/api/health", get(health))

@@ -1,8 +1,17 @@
 (() => {
   const $ = (id) => document.getElementById(id);
-  const state = { token: localStorage.getItem('zera-token') || '', notes: [], current: null, dirty: false };
+  const state = { token: localStorage.getItem('zera-token') || '', notes: [], current: null, dirty: false, view: 'capture' };
 
   const status = (msg) => { $('status').textContent = msg || ''; };
+  const hint = (msg) => { $('capture-hint').textContent = msg || ''; };
+
+  function setView(view) {
+    state.view = view;
+    $('capture-view').classList.toggle('hidden', view !== 'capture');
+    $('review-view').classList.toggle('hidden', view !== 'review');
+    $('tab-capture').classList.toggle('active', view === 'capture');
+    $('tab-review').classList.toggle('active', view === 'review');
+  }
 
   async function api(path, options = {}) {
     const opts = { ...options, headers: { ...(options.headers || {}) } };
@@ -33,6 +42,7 @@
       await api('/api/health');
       $('app').classList.remove('hidden');
       status('Conectado');
+      setView('capture');
       await refresh();
     } catch (e) { status(e.message); }
   }
@@ -47,13 +57,32 @@
       const li = document.createElement('li');
       li.textContent = note.title;
       const small = document.createElement('small');
-      small.textContent = note.path;
+      small.textContent = note.path + (note.tags.length ? `  ·  ${note.tags.join(', ')}` : '');
       li.appendChild(small);
       if (state.current === note.path) li.classList.add('active');
       li.addEventListener('click', () => open(note.path));
       list.appendChild(li);
     }
     status(`${state.notes.length} notas`);
+  }
+
+  async function capture() {
+    const text = $('capture-text').value.trim();
+    if (!text) { hint('Escribe algo primero'); return; }
+    const button = $('capture-save');
+    button.disabled = true;
+    hint('Clasificando…');
+    try {
+      const res = await api('/api/capture', { method: 'POST', body: { content: text } });
+      $('capture-text').value = '';
+      hint(`${res.classified ? 'Clasificada' : 'Guardada en inbox'} · ${res.folder || 'raíz'} · ${res.tags.join(', ') || 'sin etiquetas'}`);
+      status('Nota guardada');
+      await refresh();
+    } catch (e) {
+      hint(`Error: ${e.message}`);
+    } finally {
+      button.disabled = false;
+    }
   }
 
   async function open(path) {
@@ -63,6 +92,14 @@
     state.dirty = false;
     $('current').textContent = note.path;
     $('editor').value = note.content;
+    const inFolder = note.path.split('/').slice(0, -1).join('/');
+    const declared = note.content.match(/^carpeta:\s*(.*)$/m);
+    $('folder-edit').value = declared ? declared[1].trim() : inFolder;
+    const declaredTags = note.content.match(/^tags:\s*(.*)$/m);
+    $('tag-edit').value = declaredTags
+      ? declaredTags[1].replace(/#/g, '').trim()
+      : '';
+    setView('review');
     refresh();
   }
 
@@ -74,6 +111,21 @@
     state.dirty = false;
     status('Guardada');
     refresh();
+  }
+
+  async function reclassify() {
+    if (!state.current) { status('Selecciona una nota'); return; }
+    const tags = $('tag-edit').value.split(',').map((t) => t.trim()).filter(Boolean);
+    const res = await api('/api/reclassify', {
+      method: 'POST',
+      body: { path: state.current, tags, folder: $('folder-edit').value.trim() },
+    });
+    state.current = res.path;
+    state.dirty = false;
+    $('current').textContent = res.path;
+    status('Reclasificada');
+    await refresh();
+    await open(res.path);
   }
 
   async function create() {
@@ -125,6 +177,13 @@
 
   $('login').addEventListener('click', enter);
   $('token').addEventListener('keydown', (e) => { if (e.key === 'Enter') enter(); });
+  $('tab-capture').addEventListener('click', () => setView('capture'));
+  $('tab-review').addEventListener('click', () => { setView('review'); refresh(); });
+  $('capture-save').addEventListener('click', capture);
+  $('capture-text').addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') capture();
+  });
+  $('reclassify-save').addEventListener('click', reclassify);
   $('refresh').addEventListener('click', refresh);
   $('new-note').addEventListener('click', create);
   $('save').addEventListener('click', save);
