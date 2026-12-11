@@ -11,9 +11,9 @@
 <body>
   <header>
     <h1>Zera</h1>
-    <input id="token" type="password" placeholder="Token de acceso" autocomplete="off">
+    <input id="token" type="password" placeholder="Token de acceso" autocomplete="off" aria-label="Token de acceso">
     <button id="login">Entrar</button>
-    <span id="status"></span>
+    <span id="status" role="status" aria-live="polite"></span>
   </header>
   <nav id="tabs">
     <button id="tab-capture" class="active">Capturar</button>
@@ -21,10 +21,10 @@
   </nav>
   <main id="app" class="hidden">
     <section id="capture-view">
-      <textarea id="capture-text" spellcheck="false" placeholder="Escribe una idea, una nota suelta, un pensamiento…"></textarea>
+      <textarea id="capture-text" spellcheck="false" aria-label="Nota suelta" placeholder="Escribe una idea, una nota suelta, un pensamiento…"></textarea>
       <div class="row">
         <button id="capture-save" class="primary">Guardar y clasificar</button>
-        <span id="capture-hint" class="muted"></span>
+        <span id="capture-hint" class="muted" role="status" aria-live="polite"></span>
       </div>
     </section>
     <section id="review-view" class="hidden">

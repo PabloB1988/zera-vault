@@ -216,6 +216,7 @@ struct ObsidianApp {
     git_history: Vec<GitCommit>,
     git_history_open: bool,
     sync_pending: bool,
+    sync_upload: bool,
     sync_rx: Option<mpsc::Receiver<Result<String, String>>>,
 }
 
@@ -290,6 +291,7 @@ impl Default for ObsidianApp {
             git_history: Vec::new(),
             git_history_open: false,
             sync_pending: false,
+            sync_upload: false,
             sync_rx: None,
         }
     }
@@ -343,6 +345,43 @@ fn sync_notes_from_server(local: &Path) -> Result<String, String> {
         "sin cambios".to_string()
     } else {
         format!("{transferred} nota(s) nuevas o actualizadas")
+    })
+}
+
+/// Sube notas del PC al VPS sin borrar nada de la bóveda remota.
+fn sync_notes_to_server(local: &Path) -> Result<String, String> {
+    let home = env::var("HOME").unwrap_or_default();
+    let ssh_expr =
+        format!("ssh -i {home}/.ssh/oracle_vps -o StrictHostKeyChecking=no -o BatchMode=yes");
+    let source = format!("{}/", local.display());
+    let output = Command::new("rsync")
+        .args([
+            "-a",
+            "--exclude=.git/",
+            "--exclude=.zera/",
+            "-e",
+            &ssh_expr,
+            &source,
+            SYNC_REMOTE,
+        ])
+        .output()
+        .map_err(|e| format!("No se pudo ejecutar rsync: {e}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if detail.is_empty() {
+            format!("rsync falló ({})", output.status)
+        } else {
+            detail
+        });
+    }
+    let transferred = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.trim_end().ends_with(".md"))
+        .count();
+    Ok(if transferred == 0 {
+        "sin cambios".to_string()
+    } else {
+        format!("{transferred} nota(s) enviadas al VPS")
     })
 }
 
@@ -421,6 +460,34 @@ impl eframe::App for ObsidianApp {
             }
             ctx.request_repaint();
         }
+
+        let can_sync = self.notes_dir.is_some() && !self.sync_pending;
+        let sync_status = self.status.clone();
+        egui::TopBottomPanel::top("sync_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Bóveda").strong());
+                if ui
+                    .add_enabled(can_sync, egui::Button::new("Traer del VPS"))
+                    .clicked()
+                {
+                    self.sync_from_server();
+                }
+                if ui
+                    .add_enabled(can_sync, egui::Button::new("Enviar al VPS"))
+                    .clicked()
+                {
+                    self.sync_to_server();
+                }
+                if self.sync_pending {
+                    ui.spinner();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !sync_status.is_empty() {
+                        ui.label(egui::RichText::new(sync_status).small().weak());
+                    }
+                });
+            });
+        });
 
         egui::SidePanel::left("file_explorer_v3")
             .resizable(true)
@@ -763,6 +830,14 @@ impl ObsidianApp {
     }
 
     fn sync_from_server(&mut self) {
+        self.start_sync(false);
+    }
+
+    fn sync_to_server(&mut self) {
+        self.start_sync(true);
+    }
+
+    fn start_sync(&mut self, upload: bool) {
         if self.sync_pending {
             return;
         }
@@ -774,11 +849,21 @@ impl ObsidianApp {
             self.save_note();
         }
         self.sync_pending = true;
-        self.status = "Sincronizando con el VPS…".to_string();
+        self.sync_upload = upload;
+        self.status = if upload {
+            "Enviando notas al VPS…".to_string()
+        } else {
+            "Trayendo notas del VPS…".to_string()
+        };
         let (tx, rx) = mpsc::channel();
         self.sync_rx = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(sync_notes_from_server(&dir));
+            let result = if upload {
+                sync_notes_to_server(&dir)
+            } else {
+                sync_notes_from_server(&dir)
+            };
+            let _ = tx.send(result);
         });
     }
 
@@ -790,7 +875,11 @@ impl ObsidianApp {
             Ok(Ok(message)) => {
                 self.sync_rx = None;
                 self.sync_pending = false;
-                self.status = format!("Sincronizado: {message}");
+                self.status = if self.sync_upload {
+                    format!("Enviado al VPS: {message}")
+                } else {
+                    format!("Traído del VPS: {message}")
+                };
                 self.refresh_notes();
                 self.refresh_backlinks();
             }
@@ -1495,6 +1584,14 @@ impl ObsidianApp {
         style
             .text_styles
             .insert(egui::TextStyle::Monospace, egui::FontId::monospace(size));
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(10.0, 6.0);
+        let rounding = egui::Rounding::same(8.0);
+        style.visuals.widgets.noninteractive.rounding = rounding;
+        style.visuals.widgets.inactive.rounding = rounding;
+        style.visuals.widgets.hovered.rounding = rounding;
+        style.visuals.widgets.active.rounding = rounding;
+        style.visuals.selection.bg_fill = egui::Color32::from_rgb(110, 96, 190);
         ctx.set_style(style);
     }
 
@@ -2519,7 +2616,8 @@ impl ObsidianApp {
                     ("Eliminar nota", "delete"),
                     ("Guardar backup Git", "git_commit"),
                     ("Ver historial Git", "git_history"),
-                    ("Sincronizar desde VPS", "sync"),
+                    ("Traer notas del VPS", "sync"),
+                    ("Enviar notas al VPS", "sync_up"),
                     ("Abrir bóveda", "vault"),
                 ];
                 egui::ScrollArea::vertical()
@@ -2561,6 +2659,7 @@ impl ObsidianApp {
             "ai" => self.ai_visible = true,
             "git_commit" => self.git_commit_now(),
             "sync" => self.sync_from_server(),
+            "sync_up" => self.sync_to_server(),
             "git_history" => {
                 self.git_history_open = true;
                 self.refresh_git_history();
