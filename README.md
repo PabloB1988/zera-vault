@@ -161,3 +161,13 @@ cargo test omniroute_stream_smoke_test -- --ignored
 - Variables nuevas: `OMNIROUTE_API_KEY` (obligatoria para `/api/ai`), `OMNIROUTE_BASE_URL` (por defecto el endpoint del VPS) y `OMNIROUTE_MODEL` (por defecto `auto/coding:free`).
 - Sin clave, `/api/ai` responde `503`; sin token, `401`; con `prompt` vacío, `400`.
 - El service worker guarda solo la interfaz (`/`, CSS, JS, manifest); las notas siempre se leen de la API y no se guardan en caché.
+
+## Fase 7c: captura rápida y clasificación
+
+- `POST /api/capture` recibe `{ "content": "…" }`: guarda la nota suelta y usa OmniRoute para proponer título, carpeta y etiquetas libres. Aplica el resultado al frontmatter (`title`, `carpeta`, `tags`) y coloca el archivo en esa carpeta.
+- Si la IA falla o no devuelve JSON válido, la nota se guarda igual en `inbox/` con la etiqueta `inbox` (`classified: false`). La respuesta incluye `path`, `folder`, `tags` y `classified`.
+- `POST /api/reclassify` recibe `{ "path": "…", "tags": [ … ], "folder": "…" }`: reemplaza etiquetas, actualiza `carpeta` y mueve el archivo si cambió de carpeta. Devuelve la nueva ruta.
+- La PWA tiene dos pestañas: **Capturar** (área de texto + «Guardar y clasificar», también ⌘/Ctrl+Enter) y **Revisar** (lista con etiquetas, editor, campos de carpeta/etiquetas y botón «Reclasificar»).
+- El service worker pasó a `zera-shell-v2` para que los teléfonos recojan la interfaz nueva.
+
+@139@
