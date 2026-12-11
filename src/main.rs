@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,7 @@ const THEME_STORAGE_KEY: &str = "theme_mode";
 const FONT_SIZE_STORAGE_KEY: &str = "ui_font_size";
 const GIT_ENABLED_STORAGE_KEY: &str = "git_backup_enabled";
 const GIT_INTERVAL_STORAGE_KEY: &str = "git_backup_interval";
+const SYNC_REMOTE: &str = "root@77.216.139.36:/var/lib/docker/volumes/oi81nmfghfrgfvpdqraxxbbx-zera-vault/_data/";
 
 enum AiMessage {
     Delta(String),
@@ -213,6 +215,8 @@ struct ObsidianApp {
     git_pending: usize,
     git_history: Vec<GitCommit>,
     git_history_open: bool,
+    sync_pending: bool,
+    sync_rx: Option<mpsc::Receiver<Result<String, String>>>,
 }
 
 impl Default for ObsidianApp {
@@ -285,6 +289,8 @@ impl Default for ObsidianApp {
             git_pending: 0,
             git_history: Vec::new(),
             git_history_open: false,
+            sync_pending: false,
+            sync_rx: None,
         }
     }
 }
@@ -301,6 +307,43 @@ struct GraphNode {
     path: PathBuf,
     pos: egui::Pos2,
     links: Vec<PathBuf>,
+}
+
+/// Trae las notas del VPS a la bóveda local sin borrar las notas locales.
+fn sync_notes_from_server(local: &Path) -> Result<String, String> {
+    let home = env::var("HOME").unwrap_or_default();
+    let ssh_expr =
+        format!("ssh -i {home}/.ssh/oracle_vps -o StrictHostKeyChecking=no -o BatchMode=yes");
+    let destination = format!("{}/", local.display());
+    let output = Command::new("rsync")
+        .args([
+            "-a",
+            "--exclude=.git/",
+            "--exclude=.zera/",
+            "-e",
+            &ssh_expr,
+            SYNC_REMOTE,
+            &destination,
+        ])
+        .output()
+        .map_err(|e| format!("No se pudo ejecutar rsync: {e}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if detail.is_empty() {
+            format!("rsync falló ({})", output.status)
+        } else {
+            detail
+        });
+    }
+    let transferred = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.trim_end().ends_with(".md"))
+        .count();
+    Ok(if transferred == 0 {
+        "sin cambios".to_string()
+    } else {
+        format!("{transferred} nota(s) nuevas o actualizadas")
+    })
 }
 
 impl eframe::App for ObsidianApp {
@@ -334,6 +377,10 @@ impl eframe::App for ObsidianApp {
 
         self.poll_ai();
         if self.ai_pending {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+        self.poll_sync();
+        if self.sync_pending {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
 
@@ -712,6 +759,52 @@ impl ObsidianApp {
                 self.refresh_git_history();
             }
             Err(e) => self.git_status = format!("Error de Git: {e}"),
+        }
+    }
+
+    fn sync_from_server(&mut self) {
+        if self.sync_pending {
+            return;
+        }
+        let Some(dir) = self.notes_dir.clone() else {
+            self.status = "Abre una bóveda primero".to_string();
+            return;
+        };
+        if self.dirty {
+            self.save_note();
+        }
+        self.sync_pending = true;
+        self.status = "Sincronizando con el VPS…".to_string();
+        let (tx, rx) = mpsc::channel();
+        self.sync_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(sync_notes_from_server(&dir));
+        });
+    }
+
+    fn poll_sync(&mut self) {
+        let Some(rx) = self.sync_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(message)) => {
+                self.sync_rx = None;
+                self.sync_pending = false;
+                self.status = format!("Sincronizado: {message}");
+                self.refresh_notes();
+                self.refresh_backlinks();
+            }
+            Ok(Err(e)) => {
+                self.sync_rx = None;
+                self.sync_pending = false;
+                self.status = format!("No se pudo sincronizar: {e}");
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.sync_rx = None;
+                self.sync_pending = false;
+                self.status = "Sincronización interrumpida".to_string();
+            }
         }
     }
 
@@ -1989,7 +2082,13 @@ impl ObsidianApp {
                 self.git_history_open = true;
                 self.refresh_git_history();
             }
+            if ui.button("Sincronizar desde VPS").clicked() {
+                self.sync_from_server();
+            }
         });
+        if self.sync_pending {
+            ui.label(egui::RichText::new("Sincronizando…").small().weak());
+        }
         ui.label(
             egui::RichText::new(format!("Cambios sin confirmar: {}", self.git_pending))
                 .small()
@@ -2420,6 +2519,7 @@ impl ObsidianApp {
                     ("Eliminar nota", "delete"),
                     ("Guardar backup Git", "git_commit"),
                     ("Ver historial Git", "git_history"),
+                    ("Sincronizar desde VPS", "sync"),
                     ("Abrir bóveda", "vault"),
                 ];
                 egui::ScrollArea::vertical()
@@ -2460,6 +2560,7 @@ impl ObsidianApp {
             "settings" => self.panel_mode = PanelMode::Settings,
             "ai" => self.ai_visible = true,
             "git_commit" => self.git_commit_now(),
+            "sync" => self.sync_from_server(),
             "git_history" => {
                 self.git_history_open = true;
                 self.refresh_git_history();

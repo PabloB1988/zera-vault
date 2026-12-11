@@ -170,4 +170,11 @@ cargo test omniroute_stream_smoke_test -- --ignored
 - La PWA tiene dos pestañas: **Capturar** (área de texto + «Guardar y clasificar», también ⌘/Ctrl+Enter) y **Revisar** (lista con etiquetas, editor, campos de carpeta/etiquetas y botón «Reclasificar»).
 - El service worker pasó a `zera-shell-v2` para que los teléfonos recojan la interfaz nueva.
 
+### Sincronización con la app de escritorio
+
+- La app de escritorio tiene un botón **Sincronizar desde VPS** en Ajustes → Backup Git (y el comando «Sincronizar desde VPS» en la paleta ⌘/Ctrl+P).
+- Usa `rsync` sobre SSH con `~/.ssh/oracle_vps` y trae las notas del volumen `/vault` del servidor a la bóveda local. No borra notas locales y omite `.git` y `.zera`.
+- Al terminar actualiza la lista y el grafo; el estado se muestra en la barra. Si hay cambios sin guardar, primero los guarda.
+- Para que las notas del teléfono aparezcan en el grafo, abre la app de escritorio y pulsa ese botón.
+
 @139@
